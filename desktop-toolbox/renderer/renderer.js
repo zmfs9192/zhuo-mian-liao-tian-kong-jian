@@ -466,6 +466,12 @@ function gotoScreen(name) {
   if (typeof updateSniffFab === 'function') updateSniffFab();
   updateBackButtons();
   syncNativeViewVisibility(); // 进入浏览器/插件屏时恢复对应原生视图
+  /* 2026-11-28-14（-22 批）：切屏即打开内容区——菜单开合状态与当前
+   * 屏同步（openMenuItem 里路由后还会再按 key 覆盖一次，新聊天/
+   * 屏幕翻译/插件等特殊入口的 key 与屏名不同，以 openMenuItem 的
+   * 为准）。 */
+  openMenuKey = SCREEN_MENU_KEY[name] || name;
+  setContentCollapsed(false);
 }
 function goBack() {
   /* 2026-11-27-10，第 2 项：返回只在当前功能内部向上一层——栈顶不是当前
@@ -506,13 +512,19 @@ window.toolbox.on('test-goto', (msg) => {
  * 账号管理。2026-11-27-2：媒体入口已去掉（播放器保留），不要再加回来。
  * 2026-11-28-3：远程页已删除（曾是空间小助手连接本机的入口）。
  * 全部菜单项打开工具箱自己的页面（本地实现与数据）。 */
-/* 2026-11-28-7：第 3 项：菜单分离为独立窗口——菜单窗口是同一份
- * index.html 带 ?menu=1 打开的第二个 BrowserWindow，渲染层按此
- * 只显示侧栏（见 styles.css 的 .menu-window）；点菜单项经 IPC
- * 转发回主窗口切页，本窗口不切页。 */
-const IS_MENU_WINDOW = new URLSearchParams(location.search).get('menu') === '1';
-function applyMenuDetached(detached) {
-  document.body.classList.toggle('menu-detached', !!detached);
+/* 2026-11-28-14（-22 批）：菜单开合切换——以当前打开的功能 key 为
+ * 状态：同一 key 二次点击折叠内容区（只剩菜单，窗口不关闭），不同
+ * key 切换内容并保持打开；程序化调用传 {toggle:false} 强制打开。
+ * 菜单分离已彻底取消：IS_MENU_WINDOW / applyMenuDetached /
+ * menu-detach-open/close、menu-navigate、menu-pin-toggle、
+ * menu-detached 事件与 #menu-detach / #menu-merge-back / #menu-pin /
+ * #sidebar-collapse / #sidebar-collapse-recent 已全部删除。 */
+let openMenuKey = 'toolbox';
+let contentCollapsed = false;
+function setContentCollapsed(collapsed) {
+  contentCollapsed = !!collapsed;
+  document.body.classList.toggle('content-collapsed', contentCollapsed);
+  positionContentHandles();
 }
 function setMenuActive(key) {
   $$('.menu-item').forEach((b) => b.classList.toggle('active', b.dataset.menu === key));
@@ -535,12 +547,25 @@ const MENU_ROUTE = {
   accounts: () => { gotoScreen('accounts'); renderAccounts(); },
   newchat: () => newAgentChat(),
 };
-function openMenuItem(key) {
-  if (key === 'newchat') { setMenuActive('agents'); newAgentChat(); return; }
-  if (key === 'screentranslate') { startScreenTranslateFromUi(); return; }
-  if (typeof key === 'string' && key.startsWith('plugin:')) { openPlugin(key.slice(7)); return; }
+async function openMenuItem(key, opts) {
+  const toggle = !(opts && opts.toggle === false);
+  // 同一 key 二次点击：折叠内容区（只剩菜单），不重复执行入口。
+  if (toggle && openMenuKey === key && !contentCollapsed) {
+    if (key === 'screentranslate' && window.toolbox.screenTranslateCancel) window.toolbox.screenTranslateCancel().catch(() => {});
+    setContentCollapsed(true);
+    return;
+  }
+  // 新聊天与插件是异步入口（先 await 列表才切屏）：必须 await 完再
+  // 定 openMenuKey，否则后到的 gotoScreen 同步会把 key 盖回屏名，
+  // 二次点就折叠不了、反而再新建一个。
+  if (key === 'newchat') { setMenuActive('agents'); await newAgentChat(); openMenuKey = 'newchat'; setContentCollapsed(false); return; }
+  if (key === 'screentranslate') { await startScreenTranslateFromUi(); openMenuKey = 'screentranslate'; setContentCollapsed(false); return; }
+  if (typeof key === 'string' && key.startsWith('plugin:')) { await openPlugin(key.slice(7)); openMenuKey = key; setContentCollapsed(false); return; }
+  if (key === 'settings') { setMenuActive('toolbox'); gotoScreen('settings'); openMenuKey = 'settings'; setContentCollapsed(false); return; }
   setMenuActive(key);
   (MENU_ROUTE[key] || (() => gotoScreen('home')))();
+  openMenuKey = key;
+  setContentCollapsed(false);
 }
 /* 2026-11-28-6：屏幕翻译入口（菜单、设置页按钮共用）——
  * 未配轮巡时主进程返回明确提示，浮窗里直接说原因与去处。 */
@@ -550,75 +575,21 @@ async function startScreenTranslateFromUi() {
   // 只有无 code 的意外失败才 toast。
   if (r && r.ok === false && !r.code && r.error) toast(r.error);
 }
-$$('.menu-item').forEach((b) => b.addEventListener('click', () => {
-  const key = b.dataset.menu;
-  if (IS_MENU_WINDOW) {
-    if (key !== 'screentranslate') setMenuActive(key);
-    window.toolbox.menuNavigate(key).catch(() => { /* 转发失败不影响 */ });
-    return;
-  }
-  openMenuItem(key);
-}));
-$('#sidebar-new-chat').addEventListener('click', () => {
-  if (IS_MENU_WINDOW) { window.toolbox.menuNavigate('newchat').catch(() => {}); return; }
-  openMenuItem('newchat');
-});
-/* 左下角设置：点齿轮进设置，只用点击，不用手势 */
-$('#sidebar-settings').addEventListener('click', () => {
-  if (IS_MENU_WINDOW) { window.toolbox.menuNavigate('settings').catch(() => {}); return; }
-  setMenuActive('toolbox'); gotoScreen('settings');
-});
-/* 2026-11-28-7：第 3 项：分离菜单 / 合并回主窗口 / 菜单窗口置顶。 */
-$('#menu-detach').addEventListener('click', async () => {
-  const r = await window.toolbox.menuDetachOpen().catch(() => null);
-  if (r && r.ok) toast('菜单已分离到独立窗口');
-  else toast((r && r.error) || '菜单分离失败');
-});
-$('#menu-merge-back').addEventListener('click', async () => {
-  await window.toolbox.menuDetachClose().catch(() => {});
-});
-$('#menu-pin').addEventListener('click', async (e) => {
-  const r = await window.toolbox.menuPinToggle().catch(() => null);
-  if (r && r.ok) e.currentTarget.textContent = r.pinned ? '取消置顶' : '置顶';
-  else toast((r && r.error) || '置顶切换失败');
-});
+$$('.menu-item').forEach((b) => b.addEventListener('click', () => openMenuItem(b.dataset.menu)));
+$('#sidebar-new-chat').addEventListener('click', () => openMenuItem('newchat'));
+/* 左下角设置：点齿轮进设置，只用点击，不用手势；同样遵循开合状态。 */
+$('#sidebar-settings').addEventListener('click', () => openMenuItem('settings'));
 if (typeof window.toolbox.on === 'function') {
-  // 主窗口收到菜单窗口的点菜单：settings 单独处理，其余走 openMenuItem。
-  window.toolbox.on('menu-navigate', (msg) => {
-    const key = msg && msg.menu;
-    if (!key) return;
-    if (key === 'settings') { setMenuActive('toolbox'); gotoScreen('settings'); return; }
-    openMenuItem(key);
-  });
-  window.toolbox.on('menu-detached', (msg) => { if (!IS_MENU_WINDOW) applyMenuDetached(msg && msg.detached); });
   // 2026-11-28-8：主进程崩溃后的重启恢复提示。
   window.toolbox.on('crash-recovered', (marker) => {
     toast(`上次启动异常退出${marker && marker.message ? `（${marker.message}）` : ''}，诊断日志已保存，可在设置 → 备份与同步 → 诊断日志里导出。`);
     renderDiagnostics();
   });
 }
-if (IS_MENU_WINDOW) {
-  document.documentElement.classList.add('menu-window');
-  document.body.classList.add('menu-window');
-  (async () => {
-    try {
-      const ov = await window.toolbox.getOverview();
-      const pin = $('#menu-pin');
-      if (pin && ov && ov.config && ov.config.menuWindowPinned === true) pin.textContent = '取消置顶';
-    } catch (e) { /* 读不到按未置顶 */ }
-  })();
-}
-$('#sidebar-collapse-recent').addEventListener('click', () => $('#recent-block').classList.toggle('collapsed'));
-/* 2026-11-28-4，第 13 项：收起边栏时清掉行内宽度（collapsed 的 84px
- * 才生效），展开时恢复拖出来的宽度。 */
+/* 2026-11-28-14（-22 批）：收起最近聊天与收起边栏已彻底取消——
+ * #sidebar-collapse-recent / #sidebar-collapse 按钮与 collapsed
+ * 分支、sidebarWidthSaved 的收起逻辑已删；侧栏宽度只由分隔条拖动。 */
 let sidebarWidthSaved = 240;
-$('#sidebar-collapse').addEventListener('click', () => {
-  const sb = $('#sidebar');
-  if (!sb.classList.contains('collapsed')) sidebarWidthSaved = sb.offsetWidth || 240;
-  const collapsed = sb.classList.toggle('collapsed');
-  if (collapsed) sb.style.width = '';
-  else sb.style.width = `${sidebarWidthSaved}px`;
-});
 /* ---------- 2026-11-28-4，第 13 项：菜单与窗口独立缩放 ----------
  * 分隔条拖动调菜单宽（200–480px，存配置，下次打开恢复）；缩放按钮在
  * 设置 → 通用 → 界面缩放里，调整整页缩放（webFrame，80%–150%，步进
@@ -634,7 +605,8 @@ function applySidebarWidth(w) {
   if (!sb) return;
   const width = Math.min(SIDEBAR_WIDTH_MAX, Math.max(SIDEBAR_WIDTH_MIN, Number(w) || SIDEBAR_WIDTH_DEFAULT));
   sidebarWidthSaved = width;
-  if (!sb.classList.contains('collapsed')) sb.style.width = `${width}px`;
+  sb.style.width = `${width}px`;
+  positionContentHandles();
 }
 function applyUiZoom(z) {
   const zoom = Math.min(UI_ZOOM_MAX, Math.max(UI_ZOOM_MIN, Number(z) || 1));
@@ -659,11 +631,10 @@ $('#setting-zoom-in').addEventListener('click', async () => {
   await saveLayoutConfig({ uiZoom: z });
 });
 $('#setting-layout-reset').addEventListener('click', async () => {
-  const sb = $('#sidebar');
-  if (sb) sb.classList.remove('collapsed');
   applySidebarWidth(SIDEBAR_WIDTH_DEFAULT);
   applyUiZoom(1);
-  await saveLayoutConfig({ sidebarWidth: SIDEBAR_WIDTH_DEFAULT, uiZoom: 1 });
+  resetContentPanel();
+  await saveLayoutConfig({ sidebarWidth: SIDEBAR_WIDTH_DEFAULT, uiZoom: 1, contentPanel: null });
   toast('已恢复默认布局');
 });
 (function () {
@@ -672,7 +643,6 @@ $('#setting-layout-reset').addEventListener('click', async () => {
   if (!resizer || !sb) return;
   let dragging = false, startX = 0, startW = 0;
   resizer.addEventListener('pointerdown', (e) => {
-    if (sb.classList.contains('collapsed')) return; // 收起时不调宽
     dragging = true; startX = e.clientX; startW = sb.offsetWidth;
     resizer.classList.add('dragging');
     resizer.setPointerCapture(e.pointerId);
@@ -691,15 +661,242 @@ $('#setting-layout-reset').addEventListener('click', async () => {
   resizer.addEventListener('pointercancel', end);
 })();
 (async () => {
-  // 启动时恢复上次的菜单宽度与缩放（只读配置，不改）。
+  // 启动时恢复上次的菜单宽度、缩放与内容面板位置（只读配置，不改）。
   try {
     const ov = await window.toolbox.getOverview();
     const cfg = (ov && ov.config) || {};
     if (cfg.sidebarWidth) applySidebarWidth(cfg.sidebarWidth);
     if (cfg.uiZoom) applyUiZoom(cfg.uiZoom);
-    if (cfg.menuDetached && !IS_MENU_WINDOW) applyMenuDetached(true);
+    if (cfg.contentPanel) applyContentPanel(cfg.contentPanel);
   } catch (e) { /* 读不到按默认布局 */ }
+  // 抓手与调整手柄是 fixed 定位：启动时按面板矩形摆一次（只靠
+  // applySidebarWidth/applyContentPanel 触发时，配置里没存宽度
+  // 就没人摆，抓手会停在静态位置）。
+  positionContentHandles();
 })();
+/* ---------- 2026-11-28-14（-22 批）：窗口边缘拖拽调大小 ----------
+ * 主窗口 frame:false、无边框透明窗口在 Windows 上系统边缘可能失效，
+ * 所以渲染层加 8 个 .win-edge 手柄（四边 8px、四角 12×12，见
+ * index.html），pointer 事件调窗口尺寸，走 window-set-bounds IPC
+ * 到主进程（按 sender 窗口、带最小尺寸与工作区夹取）。windowTransparent
+ * 默认已改为 false（main.js loadConfig 默认值），手柄与系统边缘两条
+ * 路都可用。computeResizeBounds 是纯函数，自测直接测它与手柄命中。 */
+const WIN_MIN_W = 900;
+const WIN_MIN_H = 600;
+function computeResizeBounds(start, dir, dx, dy) {
+  const b = { x: start.x, y: start.y, width: start.width, height: start.height };
+  if (dir.includes('e')) b.width = Math.max(WIN_MIN_W, b.width + dx);
+  if (dir.includes('s')) b.height = Math.max(WIN_MIN_H, b.height + dy);
+  if (dir.includes('w')) { const nw = Math.max(WIN_MIN_W, b.width - dx); b.x = b.x + (b.width - nw); b.width = nw; }
+  if (dir.includes('n')) { const nh = Math.max(WIN_MIN_H, b.height - dy); b.y = b.y + (b.height - nh); b.height = nh; }
+  return b;
+}
+$$('.win-edge').forEach((h) => {
+  h.addEventListener('pointerdown', async (e) => {
+    if (e.button !== 0 || !window.toolbox.windowGetBounds) return;
+    e.preventDefault();
+    const dir = h.dataset.resize;
+    const start = await window.toolbox.windowGetBounds().catch(() => null);
+    if (!start) return;
+    const sx = e.clientX, sy = e.clientY;
+    let pending = null, raf = 0;
+    const onMove = (ev) => {
+      pending = { dx: ev.clientX - sx, dy: ev.clientY - sy };
+      if (!raf) raf = requestAnimationFrame(() => { raf = 0; if (pending) window.toolbox.windowSetBounds(computeResizeBounds(start, dir, pending.dx, pending.dy)).catch(() => {}); });
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerup', onUp, true);
+      if (raf) cancelAnimationFrame(raf);
+      if (pending) window.toolbox.windowSetBounds(computeResizeBounds(start, dir, pending.dx, pending.dy)).catch(() => {});
+    };
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', onUp, true);
+  });
+});
+
+/* ---------- 2026-11-28-14（-22 批）：长按空白处拖动窗口 ----------
+ * 空白处（内容区/屏头空白/菜单空白等容器本身）长按 350ms 后进入
+ * 拖动模式，移动鼠标经 window-move-to IPC 移动整个窗口，松开结束；
+ * 350ms 前移动 >4px 或松开则取消；短按不触发、不干扰点击与文字选择；
+ * 按钮/输入/下拉/链接/文本可选区/.screen-head/.tabs/.win-controls/
+ * #shell-resizer/手柄上不触发；拖动期间吞掉随后的一次 click，防误触
+ * 菜单。.screen-head/.sidebar-head/.tabs 保留原有即时拖动。 */
+const LONG_PRESS_DRAG_MS = 350;
+const LONG_PRESS_MOVE_CANCEL_PX = 4;
+let suppressNextClick = false;
+let suppressClickTimer = null;
+window.addEventListener('click', (e) => {
+  if (!suppressNextClick) return;
+  suppressNextClick = false;
+  if (suppressClickTimer) { clearTimeout(suppressClickTimer); suppressClickTimer = null; }
+  e.stopPropagation();
+  e.preventDefault();
+}, true);
+function isBlankDragTarget(t) {
+  if (!t || t.nodeType !== 1) return false;
+  if (t.closest('button, input, select, textarea, a, [contenteditable], .win-edge, .content-resize, #content-drag, #shell-resizer, .win-controls, .screen-head, .tabs, .sidebar-head, .menu-item, .recent-item')) return false;
+  if (t.closest('[data-selectable], .selectable, pre, code')) return false;
+  return t === document.body || t.classList.contains('app') || t.classList.contains('shell') || t.classList.contains('content') || t.classList.contains('screen') || t.id === 'sidebar' || t.classList.contains('menu-grid') || t.id === 'recent-list';
+}
+document.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0 || !isBlankDragTarget(e.target) || !window.toolbox.windowMoveTo) return;
+  const sx = e.clientX, sy = e.clientY;
+  let dragging = false, timer = null, lastX = sx, lastY = sy, raf = 0, pending = null, ox = 0, oy = 0;
+  const cancel = () => {
+    if (timer) { clearTimeout(timer); timer = null; }
+    window.removeEventListener('pointermove', onMove, true);
+    window.removeEventListener('pointerup', onUp, true);
+    if (raf) cancelAnimationFrame(raf);
+  };
+  const flush = () => { raf = 0; if (pending) window.toolbox.windowMoveTo(pending.x, pending.y).catch(() => {}); };
+  const startDrag = async () => {
+    timer = null;
+    const b = await window.toolbox.windowGetBounds().catch(() => null);
+    if (!b) { cancel(); return; }
+    ox = sx - b.x; oy = sy - b.y;
+    dragging = true;
+    pending = { x: lastX - ox, y: lastY - oy };
+    raf = requestAnimationFrame(flush);
+  };
+  const onMove = (ev) => {
+    lastX = ev.clientX; lastY = ev.clientY;
+    if (!dragging) {
+      if (Math.abs(ev.clientX - sx) > LONG_PRESS_MOVE_CANCEL_PX || Math.abs(ev.clientY - sy) > LONG_PRESS_MOVE_CANCEL_PX) cancel();
+      return;
+    }
+    pending = { x: lastX - ox, y: lastY - oy };
+    if (!raf) raf = requestAnimationFrame(flush);
+  };
+  const onUp = () => {
+    const wasDragging = dragging;
+    cancel();
+    // 只吞拖动刚结束时紧跟着合成的那个 click（500ms 内）：不设过期
+    // 的话，拖完很久后点的第一个按钮也会被误吞（自测里复位按钮
+    // 的 click 就是这么被吞掉的，见 contentPanel20261128）。
+    if (wasDragging) {
+      suppressNextClick = true;
+      if (suppressClickTimer) clearTimeout(suppressClickTimer);
+      suppressClickTimer = setTimeout(() => { suppressNextClick = false; suppressClickTimer = null; }, 500);
+    }
+  };
+  timer = setTimeout(startDrag, LONG_PRESS_DRAG_MS);
+  window.addEventListener('pointermove', onMove, true);
+  window.addEventListener('pointerup', onUp, true);
+});
+
+/* ---------- 2026-11-28-14（-22 批）：内容面板可拖动/可调整 ----------
+ * 单窗口内实现，不另开内容窗口：停靠时内容面板是 .shell 里的 flex
+ * 子项；拖左侧抓手（#content-drag）即浮动——position:absolute，
+ * 行内 left/top/width/height，夹在 .shell 内（左缘 ≥ 侧栏右缘+4，
+ * 不遮住菜单；宽 ≥320、高 ≥200）；浮动后右/下/右下角拖拽改大小；
+ * 双击抓手复位停靠；“恢复默认布局”一并复位；位置/尺寸存配置
+ * contentPanel。手柄用 fixed 定位、按面板矩形摆位置（不随滚动跑）。 */
+const CONTENT_PANEL_MIN_W = 320;
+const CONTENT_PANEL_MIN_H = 200;
+let contentPanel = null; // {x,y,width,height}，相对 .shell；null = 停靠
+function contentShellRect() {
+  const shell = $('.shell');
+  return shell ? shell.getBoundingClientRect() : { left: 0, top: 0, width: innerWidth, height: innerHeight };
+}
+function clampContentPanel(p) {
+  const shell = contentShellRect();
+  const sb = $('#sidebar');
+  const minLeft = (sb ? sb.getBoundingClientRect().right - shell.left : 240) + 4;
+  const width = Math.max(CONTENT_PANEL_MIN_W, Math.min(p.width, shell.width - minLeft - 4));
+  const height = Math.max(CONTENT_PANEL_MIN_H, Math.min(p.height, shell.height - 4));
+  return {
+    x: Math.min(Math.max(p.x, minLeft), Math.max(minLeft, shell.width - 80)),
+    y: Math.min(Math.max(p.y, 0), Math.max(0, shell.height - 80)),
+    width, height,
+  };
+}
+function applyContentPanel(p) {
+  const content = $('.content');
+  if (!content) return;
+  if (!p) { contentPanel = null; content.classList.remove('floating'); content.style.left = ''; content.style.top = ''; content.style.width = ''; content.style.height = ''; positionContentHandles(); return; }
+  contentPanel = clampContentPanel(p);
+  content.classList.add('floating');
+  content.style.left = `${contentPanel.x}px`;
+  content.style.top = `${contentPanel.y}px`;
+  content.style.width = `${contentPanel.width}px`;
+  content.style.height = `${contentPanel.height}px`;
+  positionContentHandles();
+}
+function resetContentPanel() {
+  applyContentPanel(null);
+}
+function positionContentHandles() {
+  const content = $('.content');
+  const grip = $('#content-drag');
+  if (!content || !grip) return;
+  if (contentCollapsed) { grip.style.display = 'none'; return; }
+  const r = content.getBoundingClientRect();
+  if (!r.width) { grip.style.display = 'none'; return; }
+  grip.style.display = 'flex';
+  grip.style.left = `${r.left}px`;
+  grip.style.top = `${r.top + r.height / 2 - 24}px`;
+  const e = $('#content-resize-e'), s = $('#content-resize-s'), se = $('#content-resize-se');
+  if (e) { e.style.left = `${r.right - 8}px`; e.style.top = `${r.top}px`; e.style.width = '8px'; e.style.height = `${r.height}px`; }
+  if (s) { s.style.left = `${r.left}px`; s.style.top = `${r.bottom - 8}px`; s.style.width = `${r.width}px`; s.style.height = '8px'; }
+  if (se) { se.style.left = `${r.right - 12}px`; se.style.top = `${r.bottom - 12}px`; se.style.width = '12px'; se.style.height = '12px'; }
+}
+window.addEventListener('resize', positionContentHandles);
+(function () {
+  const content = $('.content');
+  if (content) content.addEventListener('scroll', positionContentHandles, { passive: true });
+  const grip = $('#content-drag');
+  if (grip) {
+    grip.addEventListener('dblclick', () => { resetContentPanel(); saveLayoutConfig({ contentPanel: null }); });
+    grip.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      const shell = contentShellRect();
+      const contentEl = $('.content');
+      let start = contentPanel;
+      if (!start) {
+        const r = contentEl.getBoundingClientRect();
+        start = { x: r.left - shell.left, y: r.top - shell.top, width: r.width, height: r.height };
+      }
+      const sx = e.clientX, sy = e.clientY, ox = sx - (shell.left + start.x), oy = sy - (shell.top + start.y);
+      let cur = { ...start };
+      const onMove = (ev) => {
+        cur = clampContentPanel({ ...cur, x: ev.clientX - shell.left - ox, y: ev.clientY - shell.top - oy });
+        applyContentPanel(cur);
+      };
+      const onUp = async () => {
+        window.removeEventListener('pointermove', onMove, true);
+        window.removeEventListener('pointerup', onUp, true);
+        await saveLayoutConfig({ contentPanel: contentPanel });
+      };
+      window.addEventListener('pointermove', onMove, true);
+      window.addEventListener('pointerup', onUp, true);
+    });
+  }
+  $$('.content-resize').forEach((h) => {
+    h.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || !contentPanel) return;
+      e.preventDefault();
+      const dir = h.dataset.resize;
+      const start = { ...contentPanel };
+      const sx = e.clientX, sy = e.clientY;
+      const onMove = (ev) => {
+        const next = { ...start };
+        if (dir.includes('e')) next.width = start.width + (ev.clientX - sx);
+        if (dir.includes('s')) next.height = start.height + (ev.clientY - sy);
+        applyContentPanel(next);
+      };
+      const onUp = async () => {
+        window.removeEventListener('pointermove', onMove, true);
+        window.removeEventListener('pointerup', onUp, true);
+        await saveLayoutConfig({ contentPanel: contentPanel });
+      };
+      window.addEventListener('pointermove', onMove, true);
+      window.addEventListener('pointerup', onUp, true);
+    });
+  });
+})();
+
 /* 下拉菜单（VLC / Chromium 界面内） */
 document.addEventListener('click', (e) => {
   if (!e.target.closest('.menu')) $$('.menu.open').forEach((m) => m.classList.remove('open'));
@@ -818,7 +1015,7 @@ function pkgRow(row, actions, kind) {
   fillRowIcon(wrap, () => window.toolbox.getInstalledIcon(row.id || row.name));
   const main = el('div', 'row-main');
   main.appendChild(el('div', 'row-title', row.name || row.id));
-  main.appendChild(el('div', 'row-sub', row.id + (row.source ? ` · ${row.source}` : '')));
+  main.appendChild(el('div', 'row-sub', row.id + (row.source ? ` · ${row.source}` : '') + (row.originLabel ? ` · ${row.originLabel}` : '')));
   wrap.appendChild(main);
   const ver = el('span', 'ver', row.available ? `${row.version || ''} → ${row.available}` : (row.version || ''));
   wrap.appendChild(ver);
@@ -1029,9 +1226,10 @@ function renderInstalledRows(rows) {
     nameBtn.title = '打开所在目录';
     nameBtn.addEventListener('click', () => openInstalledDir(row));
     main.appendChild(nameBtn);
-    /* 只留最小信息：引擎行显示“视频下载引擎 · 所在路径”，普通行显示标识；
-     * 文件已不在的行把台账备注也写上（如“记录在但文件已不在”）。 */
-    main.appendChild(el('div', 'row-sub', isEngine ? `视频下载引擎${row.path ? ` · ${row.path}` : ''}` : ((row.id || '') + (row.found === false && row.note ? ` · ${row.note}` : ''))));
+    /* 只留最小信息：引擎行显示“视频下载引擎 · 所在路径”，普通行显示标识
+     * 与来源标注（工具箱安装 / 本机已有）；文件已不在的行把台账备注
+     * 也写上（如“记录在但文件已不在”）。 */
+    main.appendChild(el('div', 'row-sub', isEngine ? `视频下载引擎${row.path ? ` · ${row.path}` : ''}` : ((row.id || '') + (row.originLabel ? ` · ${row.originLabel}` : '') + (row.found === false && row.note ? ` · ${row.note}` : ''))));
     wrap.appendChild(main);
     wrap.appendChild(el('span', 'ver', row.version || ''));
     const prog = el('div', 'row-progress', '');
@@ -1116,10 +1314,10 @@ async function uninstallInstalled(row, btn, prog) {
 async function loadInstalled() {
   const box = $('#installed-list');
   box.className = 'list empty-note'; box.textContent = '正在读取…';
-  // 2026-11-28-12，第 5 项：已安装只列工具箱内安装的（台账 + 便携版 +
-  // 视频引擎），不再用 winget list 全系统扫。行形沿用旧的 {id,...}，
-  // key 映射到 id，wingetId 另留着给转移/打开目录用。
-  const r = await window.toolbox.toolboxAppsList();
+  // 2026-11-28-14（-22 批）：已安装页改为全量来源（winget list +
+  // 注册表 Uninstall 表 + 台账标注），force=true 重扫；行形沿用旧
+  // 的 {id,...}，key 映射到 id，wingetId 另留着给转移/打开目录用。
+  const r = await window.toolbox.toolboxAppsList(true);
   installedRows = (r.rows || []).map((x) => ({ ...x, id: x.key, wingetId: x.wingetId || '' }));
   installedError = r.error || '';
   applyInstalledFilter();
@@ -1145,7 +1343,7 @@ async function renderToolboxApps() {
   const r = await window.toolbox.toolboxAppsList().catch(() => null);
   const rows = (r && r.rows) || [];
   box.innerHTML = '';
-  if (!rows.length) { box.textContent = '工具箱里还没装软件，去「工具管理 · 推荐软件」安装。'; return; }
+  if (!rows.length) { box.textContent = '这台电脑上还没找到已安装的软件。'; return; }
   box.className = 'list';
   for (const row of rows) {
     const wrap = el('div', 'row');
@@ -1153,7 +1351,7 @@ async function renderToolboxApps() {
     const main = el('div', 'row-main');
     main.appendChild(el('div', 'row-title', row.name || row.key));
     const kindLabel = row.kind === 'video-engine' ? '视频下载引擎' : row.kind === 'player' ? '播放器' : row.kind === 'browser' ? '浏览器' : (row.kind || '');
-    const sub = `${kindLabel}${row.version ? ` · ${row.version}` : ''} · ${row.found ? '已安装' : '未安装'}${row.path ? ` · ${row.path}` : ''}${!row.found && row.note ? ` · ${row.note}` : ''}`;
+    const sub = `${kindLabel}${row.version ? ` · ${row.version}` : ''} · ${row.found ? '已安装' : '未安装'}${row.originLabel ? ` · ${row.originLabel}` : ''}${row.path ? ` · ${row.path}` : ''}${!row.found && row.note ? ` · ${row.note}` : ''}`;
     main.appendChild(el('div', 'row-sub', sub));
     wrap.appendChild(main);
     wrap.appendChild(el('span', 'ver', row.found ? '已安装' : '未安装'));
@@ -1217,9 +1415,34 @@ async function loadUpgrades() {
     rowEl.appendChild(prog);
   }
 }
-function setRowProgress(id, text) {
+/* 2026-11-28-14（-22 批）：行内进度改成真实进度条 + 百分比/阶段
+ * 文字。pct 是数字时按它画条；运行中但解析不到百分比时画不定态
+ * 条（见 styles.css 的 .indeterminate）；终态只留文字。 */
+function setRowProgress(id, text, pct) {
   if (!id) return;
-  document.querySelectorAll(`.row-progress[data-row-id="${CSS.escape(id)}"]`).forEach((e) => { e.textContent = text; });
+  document.querySelectorAll(`.row-progress[data-row-id="${CSS.escape(id)}"]`).forEach((e) => {
+    e.innerHTML = '';
+    if (typeof pct === 'number') {
+      const bar = el('div', 'row-progress-bar');
+      const i = el('i');
+      i.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+      bar.appendChild(i);
+      e.appendChild(bar);
+    } else if (text && /中…|进行中/.test(text)) {
+      const bar = el('div', 'row-progress-bar indeterminate');
+      bar.appendChild(el('i'));
+      e.appendChild(bar);
+    }
+    if (text) e.appendChild(el('span', '', text));
+  });
+}
+/* 2026-11-28-14：正在跑的 winget 任务（按 wingetId），安装中禁用
+ * 重复点安装；任务结束（成功或失败）后解禁并刷新列表。 */
+const runningWingetJobIds = new Set();
+function syncInstallButtons() {
+  document.querySelectorAll('button[data-winget-id]').forEach((b) => {
+    b.disabled = runningWingetJobIds.has(b.dataset.wingetId);
+  });
 }
 $('#updates-refresh').addEventListener('click', loadUpgrades);
 $('#upgrade-all').addEventListener('click', () => {
@@ -1238,8 +1461,33 @@ window.toolbox.on('winget-job', (job) => {
   panel.classList.remove('hidden');
   $('#job-label').textContent = job.label;
   $('#job-status').textContent = job.status === 'running' ? '进行中…' : job.status === 'done' ? '已完成' : '失败';
+  /* 2026-11-28-14：任务面板同时显示真实进度条 + 百分比/阶段/已耗时；
+   * 解析不到百分比时至少显示阶段文字 + 不定态条 + 已耗时。 */
+  const jobProg = $('#job-progress');
+  const jobBar = $('#job-progress-bar');
+  const jobPct = $('#job-pct');
+  jobProg.classList.remove('hidden');
+  if (typeof job.pct === 'number') {
+    jobProg.classList.remove('indeterminate');
+    jobBar.style.width = `${Math.max(0, Math.min(100, job.pct))}%`;
+  } else if (job.status === 'running') {
+    jobProg.classList.add('indeterminate');
+    jobBar.style.width = '';
+  } else {
+    jobProg.classList.remove('indeterminate');
+    jobBar.style.width = job.status === 'done' ? '100%' : '0%';
+  }
+  jobPct.textContent = [
+    typeof job.pct === 'number' ? `${job.pct}%` : '',
+    job.stage || '',
+    job.elapsedMs != null ? `${(job.elapsedMs / 1000).toFixed(1)} 秒` : '',
+  ].filter(Boolean).join(' · ');
   const mj = /^(安装|更新|卸载) (\S+)/.exec(job.label || '');
   if (mj) {
+    const id = mj[2];
+    if (job.status === 'running') runningWingetJobIds.add(id);
+    else runningWingetJobIds.delete(id);
+    syncInstallButtons();
     const runningText = mj[1] === '安装' ? '安装中…' : mj[1] === '更新' ? '更新中…' : '卸载中…';
     let text = job.status === 'running' ? runningText : job.status === 'done' ? '已完成' : '失败';
     if (job.status === 'failed') {
@@ -1247,16 +1495,17 @@ window.toolbox.on('winget-job', (job) => {
         .map((l) => String(l).trim().slice(0, 200));
       if (lastLines.length) text = `失败：${lastLines.join('；')}`;
     }
-    setRowProgress(mj[2], text);
+    setRowProgress(id, text, typeof job.pct === 'number' ? job.pct : undefined);
   }
   const log = $('#job-log');
   log.textContent = (job.log || []).join('\n');
   log.scrollTop = log.scrollHeight;
-  if (job.status === 'done') {
+  if (job.status !== 'running') {
+    // 2026-11-28-14：失败时也要刷新推荐/已安装/软件页，否则安装按钮
+    // 一直禁用、列表停在旧状态。
     const m = /^(安装|更新|卸载) (\S+)/.exec(job.label || '');
     loadInstalled().then(() => { if (m && m[1] === '更新') verifyUpgrade(m[2]); });
     loadUpgrades();
-    // 2026-11-28-12，第 3 项：推荐页与软件页的状态跟着刷新（装好变“已安装”）。
     renderRecommended();
     renderToolboxApps();
   }
@@ -1625,6 +1874,8 @@ async function renderRecommended() {
       foot.appendChild(el('span', 'store-status', '未安装'));
       const btn = el('button', 'btn small primary', '安装');
       btn.type = 'button';
+      // 2026-11-28-14：安装中按 wingetId 禁用重复点（syncInstallButtons）。
+      if (app.wingetId) btn.dataset.wingetId = app.wingetId;
       btn.addEventListener('click', () => recommendedInstall(app, btn, prog));
       foot.appendChild(btn);
     }
@@ -1659,7 +1910,13 @@ async function recommendedInstall(app, btn, prog) {
     if (prog) prog.textContent = '安装中…';
     const res = await startJob(window.toolbox.wingetInstall(app.wingetId, { key: app.key, name: app.name, kind: app.kind, source: app.source || '' }));
     if (res && res.ok === false) { btn.disabled = false; btn.textContent = oldText; if (prog) prog.textContent = ''; }
-    // 成功时任务在后台跑：进度由 winget-job 事件写进行内文字，
+    else if (res && res.alreadyInstalled) {
+      // 2026-11-28-14：本机已装（注册表 / winget list 查到），不再重复装，
+      // 直接刷新成“已安装”。
+      toast(`「${app.name}」本机已装，不用再装`);
+      renderRecommended(); renderToolboxApps(); loadInstalled();
+    }
+    // 成功时任务在后台跑：进度由 winget-job 事件写进行内进度条，
     // 完成后事件里刷新推荐页，状态变“已安装”。
   } catch (e) {
     toast(`安装失败：${e.message || String(e)}`);

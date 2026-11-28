@@ -215,9 +215,44 @@ code, pre, .job-log, input[type="number"] { font-family: var(--font-mono); font-
 
 /* 内容区：窗口按钮浮于内容之上（z-index 60），不再占内容内边距 */
 .content { flex: 1; min-width: 0; overflow-y: auto; padding: 16px 24px 24px; background: transparent; }
+/* 2026-11-28-14：菜单开合切换——内容区折叠时只剩菜单，窗口不关闭。 */
+body.content-collapsed .content, body.content-collapsed #shell-resizer { display: none; }
+/* 2026-11-28-14：窗口四边+四角拖拽调大小（8px 边、12px 角，z-index
+ * 高于窗口按钮，见 index.html 的 .win-edge）。 */
+.win-edge { position: fixed; z-index: 80; -webkit-app-region: no-drag; }
+.win-edge[data-resize="n"] { top: 0; left: 0; right: 0; height: 8px; cursor: ns-resize; }
+.win-edge[data-resize="s"] { bottom: 0; left: 0; right: 0; height: 8px; cursor: ns-resize; }
+.win-edge[data-resize="e"] { top: 0; bottom: 0; right: 0; width: 8px; cursor: ew-resize; }
+.win-edge[data-resize="w"] { top: 0; bottom: 0; left: 0; width: 8px; cursor: ew-resize; }
+.win-edge[data-resize="ne"] { top: 0; right: 0; width: 12px; height: 12px; cursor: nesw-resize; }
+.win-edge[data-resize="nw"] { top: 0; left: 0; width: 12px; height: 12px; cursor: nwse-resize; }
+.win-edge[data-resize="se"] { bottom: 0; right: 0; width: 12px; height: 12px; cursor: nwse-resize; }
+.win-edge[data-resize="sw"] { bottom: 0; left: 0; width: 12px; height: 12px; cursor: nesw-resize; }
+/* 2026-11-28-14：内容面板可拖动/可调整——左侧抓手拖动移动（双击
+ * 复位），浮动后右/下/右下角拖拽改大小；面板不遮住菜单。手柄用
+ * fixed 定位、由 JS 按面板矩形摆位置（见 positionContentHandles），
+ * 不随内容滚动跑掉。 */
+#content-drag { position: fixed; z-index: 30; width: 12px; height: 48px; display: flex; align-items: center; justify-content: center; color: var(--text-tertiary); background: var(--card-bg); border: 1px solid var(--border); border-left: 0; border-radius: 0 8px 8px 0; cursor: grab; opacity: 0.7; -webkit-app-region: no-drag; }
+#content-drag:hover { opacity: 1; }
+#content-drag:active { cursor: grabbing; }
+#content-drag svg { width: 12px; height: 12px; display: block; }
+.content-resize { position: fixed; z-index: 30; display: none; -webkit-app-region: no-drag; }
+.content.floating .content-resize { display: block; }
+#content-resize-e { cursor: ew-resize; }
+#content-resize-s { cursor: ns-resize; }
+#content-resize-se { cursor: nwse-resize; }
+.content.floating { position: absolute; z-index: 20; border: 1px solid var(--border); border-radius: 12px; background: var(--card-bg); box-shadow: 0 8px 24px rgba(0,0,0,0.16); }
+/* 任务进度条（winget 安装/更新）：行内与任务面板共用。 */
+.row-progress-bar { height: 4px; border-radius: 2px; background: var(--tabs-bg); overflow: hidden; margin: 4px 0; }
+.row-progress-bar > i { display: block; height: 100%; background: var(--accent); border-radius: 2px; }
+/* 解析不到百分比时的不定态：色块左右滑动，表示“正在跑、没有百分比”。 */
+.row-progress-bar.indeterminate > i, #job-progress.indeterminate .bar { width: 40% !important; animation: row-progress-slide 1.2s ease-in-out infinite alternate; }
+@keyframes row-progress-slide { from { margin-left: 0; } to { margin-left: 60%; } }
+.job-pct { font-variant-numeric: tabular-nums; color: var(--text-secondary); }
+#job-progress { margin: 8px 0; }
+#job-progress.hidden { display: none; }
 /* 2026-11-28-12（-20 批，方案 A）：.screen 按屏分流，不再一刀切
- * 980px——表单屏 480px、列表屏 960px（默认）、仪表盘屏全幅；分离时
- * 仍全幅（下面 body.menu-detached 的规则，特性高于这两个类）。 */
+ * 980px——表单屏 480px、列表屏 960px（默认）、仪表盘屏全幅。 */
 .screen { display: none; max-width: 960px; margin: 0 auto; }
 .screen-form { max-width: 480px; }
 .screen-dash { max-width: none; }
@@ -281,14 +316,8 @@ body.transparent-mode .sidebar { background: var(--sidebar-bg); }
   border-right: 1px solid var(--sidebar-border); position: relative; z-index: 10;
   display: flex; flex-direction: column; min-height: 0; padding: 16px 16px 12px;
 }
-.sidebar.collapsed { width: 84px; }
-.sidebar.collapsed .menu-label, .sidebar.collapsed .recent,
-.sidebar.collapsed .sidebar-title, .sidebar.collapsed .new-chat { display: none; }
-.sidebar.collapsed .menu-grid { grid-template-columns: repeat(2, 1fr); }
 .sidebar-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; -webkit-app-region: drag; }
-.sidebar-head button { -webkit-app-region: no-drag; }
 .sidebar-title { font-size: 15px; font-weight: 600; line-height: 22px; }
-.sidebar-head-btns { display: flex; gap: 8px; }
 .icon-btn {
   width: 36px; height: 36px; border-radius: 50%; border: 0; background: var(--input-bg); cursor: pointer;
   font-size: 15px; color: var(--text-soft); box-shadow: 0 1px 3px rgba(0,0,0,0.12);
@@ -342,7 +371,6 @@ body.transparent-mode .sidebar { background: var(--sidebar-bg); }
 .menu-item .badge { position: static; margin-top: -4px; }
 
 .recent { margin-top: 16px; border-top: 1px solid var(--border); padding-top: 12px; }
-.recent.collapsed .recent-item { display: none; }
 .recent-head { display: flex; justify-content: space-between; color: var(--text-secondary); font-size: 13px; padding: 0 4px 8px; }
 .recent-item {
   width: 100%; border: 0; background: var(--card-bg); backdrop-filter: blur(16px) saturate(160%); -webkit-backdrop-filter: blur(16px) saturate(160%); cursor: pointer; display: flex; gap: 12px; align-items: center;
@@ -771,28 +799,6 @@ p.empty-note { color: var(--text-tertiary); padding: 8px 4px; margin: 0; font-si
  * 夹（max-width: 100%），高由 JS 在窗口 resize 时按剩余高度夹回
  * （clampAccountView），指纹尺寸只作上限，不再是死尺寸。 */
 #screen-browser .chrome-view.account-sized { max-width: 100%; min-height: 0; }
-
-/* 2026-11-28-7：第 3 项：菜单分离为独立窗口——主窗口侧栏与分隔条
- * 收起，内容区铺满；菜单窗口里只显示侧栏（.menu-window），内容区
- * 与分隔条、缩放行隐藏，合并/置顶按钮只在菜单窗口里显示。 */
-body.menu-detached:not(.menu-window) #sidebar, body.menu-detached:not(.menu-window) #shell-resizer { display: none; }
-/* 2026-11-28-11：照片第 1 项——分离后宽窗口下内容区仍被 .screen 的
- * 980px 上限居中，两边各留约 470px 黑边（沙盒 1000px 宽时看不出来，
- * 真机 1920 宽才暴露；侧边栏本身已是 display:none，不是它留的）。
- * 分离时取消上限，内容区真正占满宽度。 */
-body.menu-detached:not(.menu-window) .screen { max-width: none; }
-#menu-merge-back, #menu-pin { display: none; }
-.menu-window #sidebar { width: 100% !important; max-width: none; }
-.menu-window .content, .menu-window #shell-resizer,
-.menu-window #menu-detach, .menu-window .sidebar-title { display: none !important; }
-/* 2026-11-28-9：第 8 项：菜单窗口只留原生标题栏那一套窗口控制——
- * 应用内自定义三键（#win-controls）只操作主窗口（window-maximize 等
- * IPC 写死 mainWin），放在菜单窗口里点 □ 会去最大化主窗口，状态必然
- * 不同步；侧栏头的 ^（收起最近聊天）与 ☰（收起边栏）在只有菜单的窗口
- * 里无意义（☰ 收起边栏等于藏掉整个窗口），连同整行一起藏掉。 */
-.menu-window #win-controls, .menu-window #sidebar-head { display: none !important; }
-.menu-window #menu-merge-back, .menu-window #menu-pin { display: inline-flex; }
-.menu-window .sidebar { display: flex; }
 
 /* 第 13 项：左侧菜单与右侧窗口独立——分隔条拖动调菜单宽。 */
 #shell-resizer { flex: 0 0 5px; cursor: col-resize; background: transparent; }
