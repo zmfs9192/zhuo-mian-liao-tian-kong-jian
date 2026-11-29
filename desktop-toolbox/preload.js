@@ -8,10 +8,9 @@ contextBridge.exposeInMainWorld('toolbox', {
   wingetSearch: (q) => ipcRenderer.invoke('winget-search', q),
   wingetUpgrades: () => ipcRenderer.invoke('winget-upgrades'),
   wingetInstall: (id, meta) => ipcRenderer.invoke('winget-install', id, meta),
-  // 2026-11-28-12：工具箱内安装的软件（全量列表：winget list +
-  // 注册表 + 台账标注），供已安装页与软件页共用；meta 里的
-  // key/name/kind 用于装成功后记台账。force=true 时重扫。
-  toolboxAppsList: (force) => ipcRenderer.invoke('toolbox-apps-list', !!force),
+  // 2026-11-28-12：工具箱内安装的软件（台账 + 便携版 + 视频引擎），
+  // 供已安装页与软件页共用；meta 里的 key/name/kind 用于装成功后记台账。
+  toolboxAppsList: () => ipcRenderer.invoke('toolbox-apps-list'),
   toolboxAppsOpen: (key) => ipcRenderer.invoke('toolbox-apps-open', key),
   toolboxAppsUninstall: (key) => ipcRenderer.invoke('toolbox-apps-uninstall', key),
   toolboxAppsRemove: (key) => ipcRenderer.invoke('toolbox-apps-remove', key),
@@ -65,11 +64,6 @@ contextBridge.exposeInMainWorld('toolbox', {
   windowMaximize: () => ipcRenderer.invoke('window-maximize'),
   windowClose: () => ipcRenderer.invoke('window-close'),
   windowStatus: () => ipcRenderer.invoke('window-status'),
-  // 2026-11-28-14（-22 批）：边缘拖拽调大小与长按空白拖动窗口
-  //（作用在发请求的那个窗口：主窗口或屏幕翻译浮窗）。
-  windowGetBounds: () => ipcRenderer.invoke('window-get-bounds'),
-  windowSetBounds: (bounds) => ipcRenderer.invoke('window-set-bounds', bounds),
-  windowMoveTo: (x, y) => ipcRenderer.invoke('window-move-to', x, y),
   // 2026-11-28-4：界面缩放（webFrame 整页缩放，布局随窗口重排；
   // 范围 0.8–1.5，由渲染层读写配置 uiZoom 后调用）。
   setZoomFactor: (z) => { try { const v = Math.min(1.5, Math.max(0.8, Number(z) || 1)); webFrame.setZoomFactor(v); return { ok: true, zoom: v }; } catch (e) { return { ok: false, error: e.message || String(e) }; } },
@@ -141,6 +135,11 @@ contextBridge.exposeInMainWorld('toolbox', {
   accountRegisterCancel: (id) => ipcRenderer.invoke('account-register-cancel', id),
   // 2026-11-28-7：复制账号密钥值（值只在主进程写剪贴板）
   accountCopySecret: (id) => ipcRenderer.invoke('account-copy-secret', id),
+  // 2026-11-28-7：菜单分离为独立窗口
+  menuDetachOpen: () => ipcRenderer.invoke('menu-detach-open'),
+  menuDetachClose: () => ipcRenderer.invoke('menu-detach-close'),
+  menuNavigate: (key) => ipcRenderer.invoke('menu-navigate', key),
+  menuPinToggle: () => ipcRenderer.invoke('menu-pin-toggle'),
   // 2026-11-27-3：账号登录严格认证指纹（主进程读 Cookie，只回是否命中）
   browserLoginCheck: (url) => ipcRenderer.invoke('browser-login-check', url),
   browserLoginIgnore: (req) => ipcRenderer.invoke('browser-login-ignore', req),
@@ -270,7 +269,7 @@ contextBridge.exposeInMainWorld('toolbox', {
   diagnosticsClearLogs: () => ipcRenderer.invoke('diagnostics-clear-logs'),
   // 事件
   on: (channel, cb) => {
-    const allowed = ['winget-job', 'component-progress', 'update-progress', 'publish-progress', 'test-goto', 'window-state', 'video-engine-progress', 'video-download-progress', 'embedded-browser-open', 'ctx-translate', 'ctx-open-link', 'external-protocol-ask', 'agent-chat-delta', 'screen-translate-result', 'crash-recovered'];
+    const allowed = ['winget-job', 'component-progress', 'update-progress', 'publish-progress', 'test-goto', 'window-state', 'video-engine-progress', 'video-download-progress', 'embedded-browser-open', 'ctx-translate', 'ctx-open-link', 'external-protocol-ask', 'agent-chat-delta', 'screen-translate-result', 'menu-detached', 'menu-navigate', 'crash-recovered'];
     if (!allowed.includes(channel)) return;
     ipcRenderer.on(channel, (_e, payload) => cb(payload));
   },

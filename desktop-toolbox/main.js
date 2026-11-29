@@ -92,8 +92,8 @@ const zlib = require('zlib'); // 2026-11-28-5：手机远程托盘图标 PNG 编
  * 当天每次修改后 +1（即每天第一次发版是 -1，如 2026-11-28-1），不要
  * 手改版本号，用 node scripts/publish.js 发版（它按此规则算新版本，
  * 日期取当天台北时间，跨天从 1 开始），见 AGENTS.md 第 3 节。 */
-const VERSION = '2026.11.28-14'; // 内部 semver
-const DISPLAY_VERSION = '2026-11-28-14'; // 界面与 Release tag 用的版本号
+const VERSION = '2026.11.29-1'; // 内部 semver
+const DISPLAY_VERSION = '2026-11-29-1'; // 界面与 Release tag 用的版本号
 
 // --print-version：只打印版本号就退出（热更新自测用：替换代码
 // 文件后起一个新进程，看它读到的是不是新版本；放文件顶部，
@@ -188,18 +188,14 @@ function vlcDir() { return path.join(toolsDir(), 'vlc'); }
  * 目录如残留，启动时由 cleanupPortableChromium() 清掉。
  * 2026-11-28-12：工具箱内安装的软件台账（toolbox-apps.json）——只记
  * 工具箱自己装的软件（经工具箱走 winget 装成功的记一笔，卸载后销账）。
- * 系统里用户自己装的软件不进台账，但已安装/可更新页以 winget list +
- * 注册表为全量来源、台账只作来源标注（见 listInstalledAppsFull）。 */
+ * 系统里用户自己装的软件不进台账，已安装/可更新只按台账 + 便携版
+ * （data/tools 下的 VLC）统计，不再扫描系统安装。 */
 function toolboxAppsFile() { return path.join(userDataDir(), 'toolbox-apps.json'); }
 function loadToolboxApps() {
   try { const v = JSON.parse(fs.readFileSync(toolboxAppsFile(), 'utf8')); return Array.isArray(v) ? v : []; } catch (e) { return []; }
 }
 function saveToolboxApps(list) {
   // 2026-11-28-8：裸写收口，走 writeJsonFile（临时文件 + rename）。
-  // 2026-11-28-14：台账一变就失效全量列表缓存——否则装完/卸载后
-  // 60 秒内刷新列表会读到旧快照，新装的软件不出现（与
-  // toolboxApps20261128.recordedInListIpc 失败同一根因）。
-  try { systemInstalledCache = { at: 0, rows: null }; } catch (e) { /* 缓存尚未初始化时跳过 */ }
   try { writeJsonFile('toolbox-apps.json', list || []); return true; } catch (e) { return false; }
 }
 function recordToolboxApp(entry) {
@@ -314,10 +310,7 @@ function loadConfig() {
     notificationsEnabled: true, // 系统通知总开关，默认开
     preventSleep: false, // 防止电脑休眠，默认关；下载/更新期间自动阻止
     alwaysOnTop: false, // 窗口置顶
-    windowTransparent: false, // 窗口透明，默认关；关掉要重启生效
-    // 2026-11-28-14（-22 批）：无边框透明窗口在 Windows 上边缘拖拽
-    // 可能失效（-19 已确认），默认改为不透明；四边拖拽区另见渲染层
-    // .win-edge（透明开着也能用），想开透明仍可在设置页打开。
+    windowTransparent: true, // 窗口透明，默认开；关掉要重启生效
     closeToTray: true, // 点关闭按钮默认最小化到托盘（关掉则直接退出）
     autoStart: false, // 开机自启
     windowBounds: null, // 上次窗口大小位置 {x,y,width,height}
@@ -677,114 +670,6 @@ function toolboxAppsStatus() {
   }
   return out;
 }
-/* 2026-11-28-14（-22 批）：全量已安装扫描——已安装页与可更新页
- * 不再只按台账统计，改以 winget list + 注册表 Uninstall 表为全量
- * 来源，台账只作为来源标注（工具箱安装 / 本机已有），两边各一行
- * 一种状态，不许同一软件既显示已安装又显示未安装。
- * 行形沿用 toolboxAppsStatus（key/name/kind/source/wingetId/found/
- * path/installLocation/version/note），另加 origin（'toolbox' |
- * 'system'）与 originLabel（工具箱安装 / 本机已有）。
- * §10 VLC 规矩不变：VLC 不进已安装列表（也不进可更新），只在
- * 推荐软件里出现。60 秒内存缓存，刷新按钮传 force=true 重扫。 */
-function normAppName(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5]+/g, ''); }
-function isVlcName(name, id) {
-  return normAppName(name) === 'vlcmediaplayer' || String(id || '').toLowerCase() === 'videolan.vlc';
-}
-let systemInstalledCache = { at: 0, rows: null };
-async function listInstalledAppsFull(force) {
-  const now = Date.now();
-  if (!force && systemInstalledCache.rows && now - systemInstalledCache.at < 60000) return systemInstalledCache.rows;
-  const rows = [];
-  const byKey = new Map(); // 归一化名 / id:... -> row
-  const remember = (row) => {
-    byKey.set(normAppName(row.name), row);
-    if (row.wingetId) byKey.set(`id:${String(row.wingetId).toLowerCase()}`, row);
-  };
-  const fuzzyFind = (norm) => {
-    if (!norm || norm.length < 4) return null;
-    for (const row of rows) {
-      const n = normAppName(row.name);
-      if (n.length < 4) continue;
-      if (n === norm || norm.startsWith(n) || n.startsWith(norm)) return row;
-    }
-    return null;
-  };
-  // 1) winget list 全量
-  if (wingetAvailable()) {
-    try {
-      const r = await runWinget(['list', '--accept-source-agreements'], 120000);
-      for (const w of parseWingetTable(r.out || '')) {
-        const name = String(w.name || '').trim();
-        if (!name || isVlcName(name, w.id)) continue;
-        const row = {
-          key: String(w.id || '').trim() || name, name, kind: '', source: 'system',
-          origin: 'system', originLabel: '本机已有', wingetId: String(w.id || ''), found: true,
-          path: '', installLocation: '', version: String(w.version || ''), installedAt: 0, note: '本机已有',
-        };
-        rows.push(row); remember(row);
-      }
-    } catch (e) { /* winget 扫不到时只用注册表与台账 */ }
-  }
-  // 2) 注册表 Uninstall 表（winget 之外装的软件也进列表）
-  try {
-    for (const reg of await readRegistryUninstallRows()) {
-      const name = String(reg.name || '').trim();
-      if (!name || isVlcName(name, '')) continue;
-      const hit = byKey.get(normAppName(name)) || fuzzyFind(normAppName(name));
-      if (hit) {
-        if (!hit.installLocation && reg.installLocation) hit.installLocation = String(reg.installLocation);
-        if (!hit.version && reg.version) hit.version = String(reg.version);
-        continue;
-      }
-      const row = {
-        key: name, name, kind: '', source: 'system',
-        origin: 'system', originLabel: '本机已有', wingetId: '', found: true,
-        path: '', installLocation: String(reg.installLocation || ''), version: String(reg.version || ''), installedAt: 0, note: '本机已有',
-      };
-      rows.push(row); remember(row);
-    }
-  } catch (e) { /* 注册表读不到不拦列表 */ }
-  // 3) 台账：匹配到的合并标注“工具箱安装”，未匹配到的按文件判定保留
-  for (const e of loadToolboxApps()) {
-    const key = String(e.key || e.wingetId || '');
-    if (!key || key === 'vlc' || key === 'chromium') continue;
-    const wid = String(e.wingetId || '').toLowerCase();
-    const hit = (wid && byKey.get(`id:${wid}`)) || byKey.get(normAppName(e.name || e.key)) || fuzzyFind(normAppName(e.name || e.key));
-    if (hit) {
-      hit.source = 'toolbox-winget'; hit.origin = 'toolbox'; hit.originLabel = '工具箱安装';
-      hit.key = key;
-      if (!hit.installLocation && e.installLocation) hit.installLocation = String(e.installLocation);
-      if (!hit.version && e.version) hit.version = String(e.version);
-      if (e.kind) hit.kind = String(e.kind);
-      hit.note = '工具箱已安装';
-      remember(hit);
-      continue;
-    }
-    const exe = String(e.exe || '');
-    const loc = String(e.installLocation || '');
-    let found = false;
-    try { found = (!!exe && fs.existsSync(exe)) || (!!loc && fs.existsSync(loc)); } catch (err) { found = false; }
-    rows.push({
-      key, name: String(e.name || e.key || ''), kind: String(e.kind || ''), source: 'toolbox-winget',
-      origin: 'toolbox', originLabel: '工具箱安装', wingetId: String(e.wingetId || ''), found,
-      path: exe, installLocation: loc, version: String(e.version || ''), installedAt: e.installedAt || 0,
-      note: found ? '工具箱已安装' : '记录在但文件已不在，可卸载清理记录',
-    });
-  }
-  // 4) 视频引擎（与旧 toolbox-apps-list 一致）
-  try {
-    for (const eng of await listVideoEngines()) {
-      rows.push({
-        key: `engine:${eng.id}`, name: eng.name, kind: 'video-engine', source: 'video-engine',
-        origin: 'toolbox', originLabel: '工具箱组件', wingetId: '', found: true,
-        path: eng.path || '', installLocation: '', version: eng.version || '', installedAt: 0, note: '视频下载引擎 · 工具箱组件',
-      });
-    }
-  } catch (e) { /* 引擎扫描失败不拦列表 */ }
-  rows.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'zh'));
-  systemInstalledCache = { at: now, rows };
-  return rows;
-}
 /* 台账里的可执行文件（启动用）。便携版走 vlcStatus；
  * winget 装的按记录里的 exe / 安装目录 + 已知 exe 名找。 */
 const TOOLBOX_APP_EXE_NAMES = {
@@ -812,51 +697,36 @@ function toolboxAppExe(key) {
   } catch (err) { /* 读不到按未安装 */ }
   return '';
 }
-async function playerAppsStatus() {
+function playerAppsStatus() {
   const vlc = vlcStatus();
-  const apps = await listInstalledAppsFull();
-  const findByName = (needle) => apps.find((a) => String(a.name || '').toLowerCase().includes(needle));
-  const pot = findByName('potplayer');
-  const mpv = findByName('mpv');
+  const apps = toolboxAppsStatus();
+  const pot = apps.find((a) => a.key === 'potplayer');
+  const mpv = apps.find((a) => a.key === 'mpv');
   return {
     vlc: { key: 'vlc', name: 'VLC', found: vlc.found, path: vlc.path || '', note: vlc.found ? `工具箱已安装 · ${vlc.version}` : '未安装（可点后备下载，或从推荐软件安装）' },
-    potplayer: { key: 'potplayer', name: 'PotPlayer', found: !!(pot && pot.found), path: (pot && pot.path) || (pot && pot.installLocation) || '', note: (pot && pot.found) ? (pot.originLabel || '已安装') : '未安装' },
-    mpv: { key: 'mpv', name: 'mpv', found: !!(mpv && mpv.found), path: (mpv && mpv.path) || (mpv && mpv.installLocation) || '', note: (mpv && mpv.found) ? (mpv.originLabel || '已安装') : '未安装' },
+    potplayer: { key: 'potplayer', name: 'PotPlayer', found: !!(pot && pot.found), path: (pot && pot.path) || '', note: (pot && pot.found) ? '工具箱已安装' : '未安装' },
+    mpv: { key: 'mpv', name: 'mpv', found: !!(mpv && mpv.found), path: (mpv && mpv.path) || '', note: (mpv && mpv.found) ? '工具箱已安装' : '未安装' },
   };
 }
-async function browserAppsStatus() {
-  const apps = await listInstalledAppsFull();
-  const findBrowser = (wid, needle) => apps.find((a) => String(a.wingetId || '').toLowerCase() === wid || String(a.name || '').toLowerCase().includes(needle));
-  const chrome = findBrowser('google.chrome', 'chrome');
-  const edge = findBrowser('microsoft.edge', 'microsoft edge');
+function browserAppsStatus() {
+  const apps = toolboxAppsStatus();
+  const chrome = apps.find((a) => a.key === 'chrome');
+  const edge = apps.find((a) => a.key === 'edge');
   return {
     // 2026-11-28-2：便携版 Chromium 已删除；内嵌浏览器是 Electron
     // webview，常驻可用，不再有“已下载/未下载”状态。
     chromium: { key: 'chromium', name: 'Chromium', found: true, path: '', embedded: true, note: '内嵌浏览器 · 点开即用' },
-    chrome: { key: 'chrome', name: 'Chrome', found: !!(chrome && chrome.found), path: (chrome && chrome.path) || (chrome && chrome.installLocation) || '', note: (chrome && chrome.found) ? (chrome.originLabel || '已安装') : '未安装' },
-    edge: { key: 'edge', name: 'Edge', found: !!(edge && edge.found), path: (edge && edge.path) || (edge && edge.installLocation) || '', note: (edge && edge.found) ? (edge.originLabel || '已安装') : '未安装' },
+    chrome: { key: 'chrome', name: 'Chrome', found: !!(chrome && chrome.found), path: (chrome && chrome.path) || '', note: (chrome && chrome.found) ? '工具箱已安装' : '未安装' },
+    edge: { key: 'edge', name: 'Edge', found: !!(edge && edge.found), path: (edge && edge.path) || '', note: (edge && edge.found) ? '工具箱已安装' : '未安装' },
   };
 }
-/* 内嵌浏览器分区：系统里装的 Chrome / Edge 打开时走内嵌 webview
- *（kind 决定分区）；其他浏览器走桌面程序。 */
-function embeddedBrowserKindFor(key, wingetId, name) {
-  const k = String(key || '').toLowerCase();
-  const w = String(wingetId || '').toLowerCase();
-  const n = String(name || '').toLowerCase();
-  if (k === 'chrome' || w === 'google.chrome' || n.includes('google chrome')) return 'chrome';
-  if (k === 'edge' || w === 'microsoft.edge' || n.includes('microsoft edge')) return 'edge';
-  return '';
-}
-/* 从软件页/已安装页打开一个软件。浏览器一律走内嵌 webview（kind
- * 决定分区）；播放器 spawn 自己的窗口；视频引擎不是可打开的软件。
- * 2026-11-28-14：台账找不到时再按全量列表与注册表找安装目录——
- * 用户自己装的软件也要能在这里打开，找不到可执行文件就明说，
- * 不假装打开了。 */
-async function toolboxOpenApp(key) {
+/* 从软件页/已安装页打开一个工具箱内安装的软件。
+ * 浏览器一律走内嵌 webview（kind 决定分区）；播放器 spawn
+ * 自己的窗口；视频引擎不是可打开的软件。 */
+function toolboxOpenApp(key) {
   const k = String(key || '');
-  const embedded = embeddedBrowserKindFor(k, k, k);
-  if (embedded || k === 'chromium') {
-    sendToRenderer('embedded-browser-open', { url: '', kind: embedded || 'chromium' });
+  if (k === 'chromium' || k === 'chrome' || k === 'edge') {
+    sendToRenderer('embedded-browser-open', { url: '', kind: k });
     return { ok: true, embedded: true };
   }
   if (k === 'vlc' || k === 'potplayer' || k === 'mpv') return launchPlayerApp(k, '');
@@ -871,38 +741,7 @@ async function toolboxOpenApp(key) {
     try { const child = spawn(exe, [], { detached: true, stdio: 'ignore' }); child.unref(); return { ok: true }; }
     catch (e2) { return { ok: false, error: `打开失败：${e2.message || String(e2)}` }; }
   }
-  const spawnExe = (p) => {
-    try { const child = spawn(p, [], { detached: true, stdio: 'ignore' }); child.unref(); return { ok: true }; }
-    catch (e2) { return { ok: false, error: `打开失败：${e2.message || String(e2)}` }; }
-  };
-  // 本机已有（非台账）：先按全量列表找安装目录，再找主程序。
-  try {
-    const rows = await listInstalledAppsFull();
-    const row = rows.find((x) => String(x.key) === k || String(x.wingetId || '') === k || String(x.name || '').toLowerCase() === k.toLowerCase());
-    if (row) {
-      const emb = embeddedBrowserKindFor(row.key, row.wingetId, row.name);
-      if (emb) { sendToRenderer('embedded-browser-open', { url: '', kind: emb }); return { ok: true, embedded: true }; }
-      const loc = String(row.installLocation || row.path || '');
-      if (loc) {
-        let dir = loc;
-        try { if (!(fs.existsSync(loc) && fs.statSync(loc).isDirectory())) dir = path.dirname(loc); } catch (e) { dir = path.dirname(loc); }
-        const exe2 = findAppExeInDir(dir, row.key, row.name);
-        if (exe2) return spawnExe(exe2);
-      }
-    }
-  } catch (e) { /* 查不到按找不到处理 */ }
-  // 注册表后备：findInstalledEntry 按名/wingetId 找安装目录。
-  try {
-    const ent = await findInstalledEntry(k);
-    if (ent) {
-      const res = await resolveInstallDir(ent);
-      if (res.ok && res.path) {
-        const exe3 = findAppExeInDir(res.path, k, ent.name);
-        if (exe3) return spawnExe(exe3);
-      }
-    }
-  } catch (e) { /* 查不到按找不到处理 */ }
-  return { ok: false, error: '找不到这个软件的可执行文件（可能只装了部分组件，或安装目录不在常规位置）' };
+  return { ok: false, error: '这个不是可打开的软件' };
 }
 /* 安装目录顶层找主程序：先按名字匹配 key/应用名，排除卸载器与
  * 安装/更新辅助程序，都没有才取第一个剩下的 exe。 */
@@ -916,12 +755,9 @@ function findAppExeInDir(dir, key, name) {
   const named = needle ? files.find((n) => n.toLowerCase().replace(/[^a-z0-9]/g, '').includes(needle)) : null;
   return path.join(dir, named || files[0]);
 }
-/* 从软件页/已安装页卸载一个软件（渲染层先弹确认框）。
+/* 从软件页/已安装页卸载一个工具箱内安装的软件（渲染层先弹确认框）。
  * 便携版（VLC）直接删工具箱管理目录（含其数据）；winget
- * 装的走 winget 卸载，成功后销台账。2026-11-28-14：本机已有
- * （非台账）的软件也能卸——有 wingetId 走 winget 卸载（失败
- * 且源失败时走注册表后备），只有注册表时走注册表 UninstallString
- * 静默卸载。 */
+ * 装的走 winget 卸载，成功后销台账。 */
 async function toolboxUninstallApp(key) {
   const k = String(key || '');
   if (k === 'vlc') {
@@ -929,59 +765,20 @@ async function toolboxUninstallApp(key) {
     return { ok: true };
   }
   const entry = loadToolboxApps().find((x) => String(x.key) === k || String(x.wingetId || '') === k);
-  if (entry && entry.wingetId) {
-    if (!wingetAvailable()) return { ok: false, error: 'winget 只能在 Windows 上用' };
-    return { ok: true, ...runWingetJob(`卸载 ${entry.wingetId}`, ['uninstall', '--id', String(entry.wingetId), '-e', '--accept-source-agreements', '--disable-interactivity'], { uninstallId: String(entry.wingetId), removeAppKey: k, timeoutMs: 180000 }) };
-  }
-  if (entry) return { ok: false, error: '台账里没有这个软件的 winget 标识，无法卸载' };
-  if (process.platform !== 'win32' && !wingetMock()) return { ok: false, error: '台账里没有这个软件，无法卸载' };
-  try {
-    const rows = await listInstalledAppsFull();
-    const row = rows.find((x) => String(x.key) === k || String(x.wingetId || '') === k || String(x.name || '').toLowerCase() === k.toLowerCase());
-    if (row && row.wingetId) {
-      return { ok: true, ...runWingetJob(`卸载 ${row.wingetId}`, ['uninstall', '--id', String(row.wingetId), '-e', '--accept-source-agreements', '--disable-interactivity'], { uninstallId: String(row.wingetId), timeoutMs: 180000 }) };
-    }
-    if (row) {
-      // 只有注册表：走注册表 UninstallString 静默卸载。
-      const job = { id: ++wingetJobSeq, label: `卸载 ${row.name || k}`, status: 'running', log: [] };
-      wingetJobs.set(job.id, job);
-      sendToRenderer('winget-job', { id: job.id, label: job.label, status: job.status, log: [] });
-      void runRegistryUninstall(row.name || k, job, () => {});
-      return { ok: true, jobId: job.id };
-    }
-  } catch (e) { /* 查不到按找不到处理 */ }
-  return { ok: false, error: '台账里没有这个软件，无法卸载' };
-}
-/* 播放器主程序：先看台账，再看全量列表的缓存（播放器页渲染时
- * 已扫过，缓存是热的）。 */
-function findAppExeForKeySync(k) {
-  const exe0 = toolboxAppExe(k);
-  if (exe0) return exe0;
-  try {
-    const rows = (systemInstalledCache && systemInstalledCache.rows) || [];
-    const row = rows.find((x) => String(x.key) === k || String(x.wingetId || '') === k || String(x.name || '').toLowerCase().includes(String(k).toLowerCase()));
-    if (row) {
-      const loc = String(row.installLocation || '');
-      if (loc && fs.existsSync(loc)) {
-        const byName = (TOOLBOX_APP_EXE_NAMES[k] || []).map((n) => path.join(loc, n)).find((p) => fs.existsSync(p));
-        if (byName) return byName;
-        return findAppExeInDir(loc, k, row.name || '');
-      }
-      if (row.path && fs.existsSync(row.path)) return row.path;
-    }
-  } catch (e) { /* 查不到按找不到处理 */ }
-  return '';
+  if (!entry || !entry.wingetId) return { ok: false, error: '台账里没有这个软件，无法卸载' };
+  if (!wingetAvailable()) return { ok: false, error: 'winget 只能在 Windows 上用' };
+  return { ok: true, ...runWingetJob(`卸载 ${entry.wingetId}`, ['uninstall', '--id', String(entry.wingetId), '-e', '--accept-source-agreements', '--disable-interactivity'], { uninstallId: String(entry.wingetId), removeAppKey: k, timeoutMs: 180000 }) };
 }
 function launchPlayerApp(kind, target) {
   if (kind === 'potplayer') {
-    const exe = findAppExeForKeySync('potplayer');
+    const exe = toolboxAppExe('potplayer');
     if (!exe) return { ok: false, error: 'PotPlayer 未安装：去「工具管理 · 推荐软件」安装。' };
     const child = spawn(exe, target ? [target] : [], { detached: true, stdio: 'ignore' });
     child.unref();
     return { ok: true };
   }
   if (kind === 'mpv') {
-    const exe = findAppExeForKeySync('mpv');
+    const exe = toolboxAppExe('mpv');
     if (!exe) return { ok: false, error: 'mpv 未安装：去「工具管理 · 推荐软件」安装。' };
     const child = spawn(exe, target ? [target] : [], { detached: true, stdio: 'ignore' });
     child.unref();
@@ -1265,48 +1062,10 @@ async function ensureBundledComponents() {
 
 /* ---------------- winget 工具管理 ---------------- */
 
-/* 2026-11-28-14（-22 批）：winget 自测注入点——只在自测里设置
- * globalThis.__wingetMock（{ list: {id: {name, version, source}},
- * upgradeRows: [{name, id, version, available, source}],
- * registryRows: [{name, version, installLocation, uninstallString}],
- * install: {code, lines, installedRow} }），正常运行时恒为
- * undefined，绝不影响真机。 */
-function wingetMock() { return (typeof globalThis !== 'undefined' && globalThis.__wingetMock) || null; }
 function wingetAvailable() {
-  return process.platform === 'win32' || !!wingetMock();
-}
-/* mock 下按注入的表拼 winget 表格输出（列宽与 parseWingetTable
- * 的表头定位对齐：名称 30、ID 25、版本 14、可用 14、源其余）。 */
-function mockWingetTable(rows, withAvailable) {
-  const head = withAvailable
-    ? `${'名称'.padEnd(30)}${'ID'.padEnd(25)}${'版本'.padEnd(14)}${'可用'.padEnd(14)}源`
-    : `${'名称'.padEnd(30)}${'ID'.padEnd(25)}${'版本'.padEnd(14)}源`;
-  const sep = '-'.repeat(90);
-  const body = (rows || []).map((r) => withAvailable
-    ? `${String(r.name || '').padEnd(30)}${String(r.id || '').padEnd(25)}${String(r.version || '').padEnd(14)}${String(r.available || '').padEnd(14)}${r.source || 'winget'}`
-    : `${String(r.name || '').padEnd(30)}${String(r.id || '').padEnd(25)}${String(r.version || '').padEnd(14)}${r.source || 'winget'}`).join('\n');
-  return `${head}\n${sep}\n${body}\n`;
-}
-function mockWingetRun(args) {
-  const mock = wingetMock() || {};
-  const list = mock.list || {};
-  if (args[0] === 'list') {
-    const idIdx = args.indexOf('--id');
-    if (idIdx >= 0 && args[idIdx + 1]) {
-      const id = String(args[idIdx + 1]);
-      const hit = Object.entries(list).find(([k]) => k.toLowerCase() === id.toLowerCase());
-      const rows = hit ? [{ name: hit[1].name || hit[0], id: hit[0], version: hit[1].version || '', source: hit[1].source || 'winget' }] : [];
-      return { code: 0, out: mockWingetTable(rows, false), err: '' };
-    }
-    const rows = Object.entries(list).map(([id, v]) => ({ name: (v && v.name) || id, id, version: (v && v.version) || '', source: (v && v.source) || 'winget' }));
-    return { code: 0, out: mockWingetTable(rows, false), err: '' };
-  }
-  if (args[0] === 'upgrade') return { code: 0, out: mockWingetTable(mock.upgradeRows || [], true), err: '' };
-  return { code: 0, out: '', err: '' };
+  return process.platform === 'win32';
 }
 function runWinget(args, timeoutMs = 120000) {
-  const mock = wingetMock();
-  if (mock) return Promise.resolve(mockWingetRun(args));
   return new Promise((resolve) => {
     const child = spawn('winget', args, { windowsHide: true });
     let out = '';
@@ -1357,103 +1116,6 @@ function parseWingetTable(text) {
   return rows;
 }
 
-/* 2026-11-28-14（-22 批）：解析 winget 输出里的进度——百分比优先，
- * 没有百分比时按阶段词给阶段文字；两者都没有返回 null（调用方
- * 显示“进行中…”+ 已耗时）。纯函数，自测直接验。 */
-function parseWingetProgress(line) {
-  const t = String(line || '');
-  let stage = '';
-  if (/已成功安装|Successfully installed/.test(t)) stage = '已完成';
-  else if (/正在下载|Downloading/.test(t)) stage = '下载中';
-  else if (/正在验证|Verifying/.test(t)) stage = '验证中';
-  else if (/正在安装|Installing/.test(t)) stage = '安装中';
-  else if (/Found|已找到|正在搜索|正在查找/.test(t)) stage = '查找中';
-  const m = t.match(/(\d{1,3})\s*%/);
-  const pct = m ? Math.min(100, Math.max(0, Number(m[1]))) : null;
-  if (!stage && pct == null) return null;
-  return { pct, stage };
-}
-/* winget 失败的白话原因（只按已知的报错文本映射，没命中的返回 ''，
- * 调用方只展示 winget 原始报错行，不编原因）。 */
-function explainWingetFailure(logText, code) {
-  const t = String(logText || '');
-  if (/搜索源|failed to.*source|source.*fail|0x8a15/i.test(t)) return 'winget 连不上软件源（搜索源失败），请检查网络或稍后再试';
-  if (/需要管理员|管理员权限|access is denied|拒绝访问/i.test(t)) return '需要管理员权限：请以管理员身份运行工具箱再试';
-  if (/0x800704c7|1603|已取消|user cancelled|cancelled/i.test(t)) return `安装被取消或中途退出（退出码 ${code}）`;
-  if (/already installed|已安装/.test(t)) return '本机已装过这个软件或旧版本冲突：先卸载旧版再装';
-  if (/找不到|not found|no package found/i.test(t)) return 'winget 源里找不到这个软件（标识可能不对或源未同步）';
-  return '';
-}
-/* 安装完成后的真实核验：依次用 winget list --id、注册表确认软件
- * 真的装上了，并带回真实版本号与安装目录。核验不到返回 ok:false，
- * 调用方必须判失败、不记台账、不报“安装成功”。 */
-async function verifyInstalledApp(recordApp) {
-  const id = String((recordApp && recordApp.wingetId) || '');
-  const name = String((recordApp && recordApp.name) || (recordApp && recordApp.key) || '');
-  if (id && wingetAvailable()) {
-    try {
-      const r = await runWinget(['list', '--id', id, '--accept-source-agreements'], 60000);
-      const rows = parseWingetTable(r.out || '');
-      if (rows[0]) {
-        const ent = await findInstalledEntry(id);
-        const loc = (ent && ent.installLocation) || '';
-        const exe = loc ? (findAppExeInDir(loc, recordApp.key, rows[0].name) || '') : '';
-        return { ok: true, via: 'winget-list', name: rows[0].name || name, version: rows[0].version || '', installLocation: loc, exe };
-      }
-    } catch (e) { /* 继续下一条核验 */ }
-  }
-  const ent = await findInstalledEntry(id || name);
-  if (ent) {
-    const loc = String(ent.installLocation || '');
-    const exe = loc ? (findAppExeInDir(loc, recordApp.key, ent.name) || '') : '';
-    return { ok: true, via: 'registry', name: ent.name || name, version: ent.version || '', installLocation: loc, exe };
-  }
-  return { ok: false, via: '', name, version: '', installLocation: '', exe: '' };
-}
-/* mock 下的假 winget 子进程（自测用）：按注入的 install.lines
- * 逐行吐 stdout，最后按 install.code 触发 close；装成功时把
- * install.installedRow 写进 mock.list，模拟“装完后 winget list
- * 能查到”。只实现 runWingetJob 用到的接口（stdout/stderr 的
- * on('data')、on('error')/on('close')、kill）。 */
-function createMockWingetChild(args) {
-  const mock = wingetMock() || {};
-  const cfg = mock.install || {};
-  const code = typeof cfg.code === 'number' ? cfg.code : 0;
-  const id = Array.isArray(args) && args[0] === 'install' ? String(args[2] || '') : '';
-  const lines = Array.isArray(cfg.lines) ? cfg.lines : [
-    `Found ${id} [${id}] Version 1.0.0`,
-    'Downloading https://example.com/app.exe',
-    '  ██████████  45%',
-    '  ████████████████████  100%',
-    'Verifying installer',
-    'Installing',
-    'Successfully installed',
-  ];
-  const mkStream = () => {
-    const s = { _h: {}, on(ev, fn) { (this._h[ev] = this._h[ev] || []).push(fn); return this; }, _emit(ev, d) { for (const f of (this._h[ev] || [])) f(d); } };
-    return s;
-  };
-  const child = {
-    _h: {}, _killed: false,
-    stdout: mkStream(), stderr: mkStream(),
-    kill() { this._killed = true; },
-    on(ev, fn) { (this._h[ev] = this._h[ev] || []).push(fn); return this; },
-    _emit(ev, ...a) { for (const f of (this._h[ev] || [])) f(...a); },
-  };
-  let i = 0;
-  const step = () => {
-    if (child._killed) { child._emit('close', -1); return; }
-    if (i < lines.length) { child.stdout._emit('data', Buffer.from(`${lines[i++]}\n`)); setTimeout(step, 20); return; }
-    if (code === 0 && id && cfg.installedRow) {
-      if (!mock.list) mock.list = {};
-      mock.list[id] = { name: cfg.installedRow.name || id, version: cfg.installedRow.version || '', source: cfg.installedRow.source || 'winget' };
-    }
-    child._emit('close', code);
-  };
-  setTimeout(step, 20);
-  return child;
-}
-
 const wingetJobs = new Map(); // jobId -> {label, status, log[]}
 let wingetJobSeq = 0;
 /* 2026-11-26-6 B1：winget 任务原来没有超时、没有
@@ -1466,24 +1128,34 @@ let wingetJobSeq = 0;
  * 报错行，再加一句白话原因。 */
 function runWingetJob(label, args, opts) {
   const id = ++wingetJobSeq;
-  const job = { id, label, status: 'running', log: [], startedAt: Date.now(), pct: null, stage: '' };
+  const job = { id, label, status: 'running', log: [] };
   wingetJobs.set(id, job);
-  const push = () => sendToRenderer('winget-job', { id, label, status: job.status, log: job.log.slice(-80), pct: job.pct, stage: job.stage, elapsedMs: Date.now() - job.startedAt });
+  const push = () => sendToRenderer('winget-job', { id, label, status: job.status, log: job.log.slice(-80) });
   push();
   const timeoutMs = (opts && opts.timeoutMs) || (String(label || '').startsWith('卸载') ? 180000 : 0);
   const uninstallId = (opts && opts.uninstallId) ? String(opts.uninstallId) : '';
-  /* 2026-11-28-14（-22 批）：台账挂钩——装成功先真实核验再记台账
-   *（verifyInstalledApp：winget list / 注册表确认，带回真实 exe、
-   * 安装目录、版本号）；核验不到判失败、不记台账、不报“安装成功”。
-   * 旧做法（先同步记一笔空 exe，异步再补安装目录）就是“提示安装
-   * 成功却显示未安装”的根因，已删。卸载成功销账（removeAppKey）。 */
+  /* 2026-11-28-12：台账挂钩——装成功记一笔（opts.recordApp），卸成功
+   * 销账（opts.removeAppKey）。记账先同步落一笔（列表刷新能看到），
+   * 安装目录随后异步反查补上；写台账失败不影响任务结果。 */
   const recordApp = (opts && opts.recordApp && typeof opts.recordApp === 'object') ? opts.recordApp : null;
   const removeAppKey = (opts && opts.removeAppKey) ? String(opts.removeAppKey) : '';
-  const finishLedger = (ok) => {
+  const doneCb = (ok) => {
     if (!ok) return;
-    try { if (removeAppKey) removeToolboxApp(removeAppKey); } catch (e) { /* 台账写失败不影响任务结果 */ }
+    try {
+      if (recordApp && recordApp.key) {
+        recordToolboxApp(recordApp);
+        void (async () => {
+          try {
+            const ent = await findInstalledEntry(recordApp.wingetId || recordApp.key);
+            const loc = (ent && ent.installLocation) || '';
+            if (loc) recordToolboxApp({ ...recordApp, installLocation: loc, version: (ent && ent.version) || recordApp.version || '' });
+          } catch (e) { /* 查不到安装目录不影响已记的台账 */ }
+        })();
+      }
+      if (removeAppKey) removeToolboxApp(removeAppKey);
+    } catch (e) { /* 台账写失败不影响任务结果 */ }
   };
-  const child = wingetMock() ? createMockWingetChild(args) : spawn('winget', args, { windowsHide: true });
+  const child = spawn('winget', args, { windowsHide: true });
   let finished = false;
   let timer = null;
   const finishFailed = (line) => {
@@ -1492,6 +1164,7 @@ function runWingetJob(label, args, opts) {
     job.status = 'failed';
     if (line) job.log.push(line);
     push();
+    doneCb(false);
   };
   if (timeoutMs > 0) {
     timer = setTimeout(() => {
@@ -1503,69 +1176,37 @@ function runWingetJob(label, args, opts) {
   const onData = (d) => {
     for (const line of d.toString().split(/\r?\n/)) {
       const t = line.trim();
-      if (!t) continue;
-      job.log.push(t);
-      // 2026-11-28-14：进度——解析百分比/阶段，推给渲染层画进度条；
-      // 解析不到百分比时至少有阶段文字 + 已耗时（push 里带 elapsedMs）。
-      const p = parseWingetProgress(t);
-      if (p) { if (p.pct != null) job.pct = p.pct; if (p.stage) job.stage = p.stage; }
+      if (t) job.log.push(t);
     }
     push();
   };
   child.stdout.on('data', onData);
   child.stderr.on('data', onData);
-  child.on('error', (e) => { if (timer) clearTimeout(timer); if (!finished) { finished = true; job.status = 'failed'; job.log.push(`启动 winget 失败：${e.message}`); push(); } });
+  child.on('error', (e) => { if (timer) clearTimeout(timer); if (!finished) { finished = true; job.status = 'failed'; job.log.push(`启动 winget 失败：${e.message}`); push(); doneCb(false); } });
   child.on('close', (code) => {
     if (timer) clearTimeout(timer);
     if (finished) return;
-    finished = true; // 异步核验期间不再重复进入
-    void (async () => {
-      if (code === 0) {
-        if (recordApp && recordApp.key) {
-          const v = await verifyInstalledApp(recordApp);
-          if (v.ok) {
-            job.status = 'done'; job.pct = 100; job.stage = '已完成';
-            job.log.push('完成');
-            try { recordToolboxApp({ ...recordApp, name: v.name || recordApp.name, exe: v.exe, installLocation: v.installLocation, version: v.version || recordApp.version || '' }); } catch (e) { /* 台账写失败不影响任务结果 */ }
-            push(); finishLedger(true); return;
-          }
-          job.status = 'failed'; job.pct = null; job.stage = '';
-          job.log.push(`安装程序已退出（退出码 0），但在本机上没找到「${recordApp.name || recordApp.wingetId}」：winget list 与注册表均未确认，未记为已安装。请看上面 winget 的原始输出，或点重试。`);
-          push(); return;
-        }
-        job.status = 'done'; job.pct = 100; job.stage = '已完成'; job.log.push('完成'); push(); finishLedger(true); return;
-      }
-      // 失败：先看是不是搜索源失败——是则走注册表后备，不再依赖搜索源
-      const logText = job.log.join('\n');
-      const sourceFailed = /搜索源|failed to.*source|source.*fail|0x8a15/i.test(logText);
-      if (uninstallId && sourceFailed) {
-        job.log.push('白话原因：winget 连不上软件源（搜索源失败），所以找不到这个软件；改用注册表里的卸载命令继续卸载，不再依赖搜索源。');
-        push();
-        void runRegistryUninstall(uninstallId, job, () => { finishLedger(job.status === 'done'); });
-        return;
-      }
-      job.status = 'failed';
-      job.log.push(`winget 退出码 ${code}`);
-      const why = explainWingetFailure(logText, code);
-      if (why) job.log.push(`白话原因：${why}`);
+    if (code === 0) { finished = true; job.status = 'done'; job.log.push('完成'); push(); doneCb(true); return; }
+    // 失败：先看是不是搜索源失败——是则走注册表后备，不再依赖搜索源
+    const logText = job.log.join('\n');
+    const sourceFailed = /搜索源|failed to.*source|source.*fail|0x8a15/i.test(logText);
+    if (uninstallId && sourceFailed) {
+      job.log.push('白话原因：winget 连不上软件源（搜索源失败），所以找不到这个软件；改用注册表里的卸载命令继续卸载，不再依赖搜索源。');
       push();
-    })();
+      void runRegistryUninstall(uninstallId, job, () => { finished = true; doneCb(job.status === 'done'); });
+      return;
+    }
+    finished = true;
+    job.status = 'failed';
+    job.log.push(`winget 退出码 ${code}`);
+    push();
+    doneCb(false);
   });
   return { jobId: id };
 }
 /* 注册表 UninstallString 静默卸载（B1 后备、B2/B3 共用查找）。
  * 先查已导入清单里的 wingetId 映射，再读注册表 Uninstall 表。 */
 async function readRegistryUninstallRows() {
-  // 2026-11-28-14：自测注入——mock.registryRows 直接当注册表行用。
-  const mock = wingetMock();
-  if (mock && Array.isArray(mock.registryRows)) {
-    return mock.registryRows.map((row) => ({
-      name: String((row && row.name) || ''), version: String((row && row.version) || ''),
-      publisher: String((row && row.publisher) || ''), installLocation: String((row && row.installLocation) || ''),
-      uninstallString: String((row && row.uninstallString) || ''), displayIcon: String((row && row.displayIcon) || ''),
-      registryKey: String((row && row.registryKey) || ''),
-    })).filter((r) => r.name);
-  }
   if (process.platform !== 'win32') return [];
   const ps = `Get-ItemProperty HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*, HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*, HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\* -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName } | Select-Object DisplayName, DisplayVersion, Publisher, InstallLocation, UninstallString, DisplayIcon, PSPath | ConvertTo-Json -Depth 2`;
   const r = await runCmd('powershell', ['-NoProfile', '-Command', ps], 120000);
@@ -4470,15 +4111,109 @@ function createWindow() {
   mainWin.webContents.on('responsive', () => { /* 恢复响应，无需额外动作 */ });
 }
 
-/* 2026-11-28-14（-22 批）：菜单分离已彻底取消——openMenuWindow /
- * closeMenuWindow / restoreMenuWindow、menu-detach-open/close、
- * menu-navigate、menu-pin-toggle、menu-detached 事件与
- * applyMenuDetached、IS_MENU_WINDOW 分支、.menu-window 与
- * body.menu-detached 样式、配置里的 menuDetached /
- * menuWindowBounds / menuWindowPinned 已全部删除（旧值启动时
- * 静默清掉，不再恢复、不再写入）。菜单改用开合切换：点一次打开
- * 内容区，再点一次折叠，点别的打开别的（见 renderer.js
- * openMenuItem / setContentCollapsed）。 */
+/* ---------- 2026-11-28-7：菜单分离为独立窗口 ----------
+ * 侧栏与主窗口是同一个渲染进程里的两块 DOM，拖分隔条只能改宽、
+ * 分不开。真正的分离是另开一个 BrowserWindow，只渲染菜单（同一
+ * 份 index.html，带 ?menu=1，渲染层按此只显示侧栏）；主窗口侧栏
+ * 收起、内容区铺满。菜单窗口里点菜单项经 IPC 转发回主窗口切页；
+ * 关掉菜单窗口（点 X 或点“合并回主窗口”）即合并。分离状态与
+ * 窗口位置、置顶状态存配置，下次启动恢复。 */
+let menuWin = null;
+function menuWindowBounds() {
+  const cfg = getConfig();
+  const b = (cfg.menuWindowBounds && typeof cfg.menuWindowBounds === 'object') ? cfg.menuWindowBounds : null;
+  if (!b) return null;
+  const w = Math.min(Math.max(240, Number(b.width) || 0), 800);
+  const h = Math.min(Math.max(400, Number(b.height) || 0), 1200);
+  if (!w || !h) return null;
+  return { width: w, height: h, x: Number.isFinite(Number(b.x)) ? Number(b.x) : undefined, y: Number.isFinite(Number(b.y)) ? Number(b.y) : undefined };
+}
+function sendMenuDetachedState() {
+  const detached = !!menuWin && !menuWin.isDestroyed();
+  sendToRenderer('menu-detached', { detached });
+}
+function openMenuWindow() {
+  if (menuWin && !menuWin.isDestroyed()) { try { menuWin.focus(); } catch (e) { /* 聚焦失败不影响 */ } return { ok: true, detached: true, already: true }; }
+  const bounds = menuWindowBounds();
+  const cfg = getConfig();
+  // 2026-11-28-10：第 3 项：没有保存过位置时，菜单窗口放主窗口右侧
+  // （贴着主窗口、留 16px 间隙），不再让系统级联把它叠到主窗口左上
+  // ——叠在主窗口上时，深色菜单看起来像主窗口原地留下的黑框。放不下
+  // 就居中在主窗口上；主窗口不存在时走系统默认位置。
+  let initX; let initY;
+  if (!bounds || bounds.x === undefined || bounds.y === undefined) {
+    try {
+      const mw = (mainWin && !mainWin.isDestroyed()) ? mainWin.getBounds() : null;
+      const area = screen.getPrimaryDisplay().workArea;
+      const w = (bounds && bounds.width) || 360;
+      const h = (bounds && bounds.height) || 720;
+      if (mw && mw.x + mw.width + 16 + w <= area.x + area.width) { initX = mw.x + mw.width + 16; initY = Math.max(area.y, Math.min(mw.y, area.y + area.height - h)); }
+      else if (mw) { initX = Math.max(area.x, mw.x + Math.round((mw.width - w) / 2)); initY = Math.max(area.y, mw.y + Math.round((mw.height - h) / 2)); }
+    } catch (e) { /* 位置算不出走系统默认 */ }
+  }
+  menuWin = new BrowserWindow({
+    width: (bounds && bounds.width) || 360,
+    height: (bounds && bounds.height) || 720,
+    minWidth: 240,
+    minHeight: 400,
+    title: '工具箱菜单',
+    frame: true,
+    backgroundColor: '#ffffff',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  if (bounds && bounds.x !== undefined && bounds.y !== undefined) { try { menuWin.setPosition(bounds.x, bounds.y); } catch (e) { /* 位置放不下不影响 */ } }
+  else if (initX !== undefined && initY !== undefined) { try { menuWin.setPosition(initX, initY); } catch (e) { /* 位置放不下不影响 */ } }
+  if (cfg.menuWindowPinned === true) { try { menuWin.setAlwaysOnTop(true); } catch (e) { /* 跳过 */ } }
+  menuWin.setMenuBarVisibility(false);
+  menuWin.loadFile(path.join(__dirname, 'renderer', 'index.html'), { query: { menu: '1' } });
+  // 2026-11-28-9：第 8 项：窗口标题要在页面加载完再设——loadFile 后
+  // document.title（桌面工具箱）会盖掉 BrowserWindow 的 title 选项。
+  menuWin.webContents.once('did-finish-load', () => {
+    try { if (menuWin && !menuWin.isDestroyed()) menuWin.setTitle('工具箱菜单'); } catch (e) { /* 标题改不上不影响 */ }
+  });
+  menuWin.on('closed', () => {
+    menuWin = null;
+    const c = getConfig();
+    if (c.menuDetached) { c.menuDetached = false; saveConfig(c); }
+    sendMenuDetachedState();
+  });
+  const saveBounds = () => {
+    if (!menuWin || menuWin.isDestroyed()) return;
+    try {
+      const b = menuWin.getBounds();
+      const c = getConfig();
+      c.menuWindowBounds = { x: b.x, y: b.y, width: b.width, height: b.height };
+      saveConfig(c);
+    } catch (e) { /* 存不下不影响 */ }
+  };
+  menuWin.on('resize', saveBounds);
+  menuWin.on('move', saveBounds);
+  const c = getConfig();
+  c.menuDetached = true;
+  saveConfig(c);
+  sendMenuDetachedState();
+  return { ok: true, detached: true };
+}
+function closeMenuWindow() {
+  if (menuWin && !menuWin.isDestroyed()) {
+    const w = menuWin;
+    menuWin = null;
+    try { w.close(); } catch (e) { /* 关不掉不影响 */ }
+  }
+  const c = getConfig();
+  if (c.menuDetached) { c.menuDetached = false; saveConfig(c); }
+  sendMenuDetachedState();
+  return { ok: true, detached: false };
+}
+function restoreMenuWindow() {
+  try {
+    if (getConfig().menuDetached) openMenuWindow();
+  } catch (e) { /* 恢复失败不拦启动 */ }
+}
 
 /* ---------- 文件关联 .toolboxbak（2026-11-26-3） ----------
  * electron-builder.yml 里注册了 fileAssociations；文件夹发行没有
@@ -5377,17 +5112,6 @@ body { font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; ba
 .btn.primary:hover { background: #1d4ed8; }
 .btn:disabled { opacity: 0.5; cursor: default; }
 .hidden { display: none !important; }
-/* 2026-11-28-14：四边+四角拖拽调大小（8px 边、12px 角，走
- * window-set-bounds IPC，带最小尺寸限制）。 */
-.win-edge { position: fixed; z-index: 50; -webkit-app-region: no-drag; }
-.win-edge[data-resize="n"] { top: 0; left: 0; right: 0; height: 8px; cursor: ns-resize; }
-.win-edge[data-resize="s"] { bottom: 0; left: 0; right: 0; height: 8px; cursor: ns-resize; }
-.win-edge[data-resize="e"] { top: 0; bottom: 0; right: 0; width: 8px; cursor: ew-resize; }
-.win-edge[data-resize="w"] { top: 0; bottom: 0; left: 0; width: 8px; cursor: ew-resize; }
-.win-edge[data-resize="ne"] { top: 0; right: 0; width: 12px; height: 12px; cursor: nesw-resize; }
-.win-edge[data-resize="nw"] { top: 0; left: 0; width: 12px; height: 12px; cursor: nwse-resize; }
-.win-edge[data-resize="se"] { bottom: 0; right: 0; width: 12px; height: 12px; cursor: nwse-resize; }
-.win-edge[data-resize="sw"] { bottom: 0; left: 0; width: 12px; height: 12px; cursor: nesw-resize; }
 @media (prefers-color-scheme: dark) {
   body { background: #09090b; color: #f5f5f7; }
   .head, .foot { border-color: rgba(255,255,255,0.08); }
@@ -5399,7 +5123,6 @@ body { font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; ba
   .btn:hover { background: #27272a; }
 }
 </style></head><body>
-<div class="win-edge" data-resize="n"></div><div class="win-edge" data-resize="s"></div><div class="win-edge" data-resize="e"></div><div class="win-edge" data-resize="w"></div><div class="win-edge" data-resize="ne"></div><div class="win-edge" data-resize="nw"></div><div class="win-edge" data-resize="se"></div><div class="win-edge" data-resize="sw"></div>
 <div class="win">
   <div class="head">
     <span class="title">屏幕翻译</span>
@@ -5459,39 +5182,6 @@ function render(p) {
   }
 }
 window.addEventListener('pointerdown', function () { if (window.toolbox && window.toolbox.screenTranslateActive) window.toolbox.screenTranslateActive(); });
-/* 2026-11-28-14：边缘拖拽调大小（与主窗口同一套 IPC）。 */
-(function () {
-  function computeBounds(start, dir, dx, dy) {
-    var b = { x: start.x, y: start.y, width: start.width, height: start.height };
-    if (dir.indexOf('e') >= 0) b.width = Math.max(320, b.width + dx);
-    if (dir.indexOf('s') >= 0) b.height = Math.max(200, b.height + dy);
-    if (dir.indexOf('w') >= 0) { var nw = Math.max(320, b.width - dx); b.x = b.x + (b.width - nw); b.width = nw; }
-    if (dir.indexOf('n') >= 0) { var nh = Math.max(200, b.height - dy); b.y = b.y + (b.height - nh); b.height = nh; }
-    return b;
-  }
-  document.querySelectorAll('.win-edge').forEach(function (h) {
-    h.addEventListener('pointerdown', async function (e) {
-      if (e.button !== 0 || !window.toolbox) return;
-      e.preventDefault();
-      var dir = h.dataset.resize;
-      var start = await window.toolbox.windowGetBounds().catch(function () { return null; });
-      if (!start) return;
-      var sx = e.clientX, sy = e.clientY, pending = null, raf = 0;
-      var onMove = function (ev) {
-        pending = { dx: ev.clientX - sx, dy: ev.clientY - sy };
-        if (!raf) raf = requestAnimationFrame(function () { raf = 0; if (pending) window.toolbox.windowSetBounds(computeBounds(start, dir, pending.dx, pending.dy)).catch(function () {}); });
-      };
-      var onUp = function () {
-        window.removeEventListener('pointermove', onMove, true);
-        window.removeEventListener('pointerup', onUp, true);
-        if (raf) cancelAnimationFrame(raf);
-        if (pending) window.toolbox.windowSetBounds(computeBounds(start, dir, pending.dx, pending.dy)).catch(function () {});
-      };
-      window.addEventListener('pointermove', onMove, true);
-      window.addEventListener('pointerup', onUp, true);
-    });
-  });
-})();
 window.addEventListener('DOMContentLoaded', function () {
   render({ state: 'loading' });
   if (window.toolbox && window.toolbox.on) window.toolbox.on('screen-translate-result', function (p) { render(p); });
@@ -5543,9 +5233,6 @@ function openScreenTranslateResultWin(rect) {
   const win = new BrowserWindow({
     x: pos.x, y: pos.y, width, height,
     frame: false, alwaysOnTop: true, skipTaskbar: true, resizable: true,
-    // 2026-11-28-14：浮窗也能四边+四角拖拽调大小（见
-    // screenTranslateResultHtml 里的 .win-edge 手柄）。
-    minWidth: 320, minHeight: 200,
     minimizable: false, maximizable: false, fullscreenable: false,
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false },
   });
@@ -10591,7 +10278,7 @@ async function phoneRemoteHandle(req, res) {
       if (req.method === 'POST' && pathname === '/api/v1/open-app') {
         let body;
         try { body = await phoneRemoteReadJsonBody(req); } catch (e) { phoneRemoteSendJson(res, 400, { ok: false, error: e.message || String(e) }); return; }
-        const r = await toolboxOpenApp(String(body.key || ''));
+        const r = toolboxOpenApp(String(body.key || ''));
         log('打开软件', r.ok !== false, String(body.key || ''));
         phoneRemoteSendJson(res, r.ok === false ? 400 : 200, r);
         return;
@@ -11017,25 +10704,14 @@ function registerIpc() {
   ipcMain.handle('winget-upgrades', async () => {
     if (!wingetAvailable()) return { available: false, rows: [] };
     const r = await runWinget(['upgrade', '--accept-source-agreements'], 90000);
-    // 2026-11-28-14（-22 批）：可更新不再按台账过滤——winget upgrade
-    // 的结果全量展示，点更新走真实升级；只标来源（工具箱安装 /
-    // 本机已有）。§10：VLC 不进可更新。
-    const ledgerIds = new Set(loadToolboxApps().map((a) => String(a.wingetId || '').toLowerCase()).filter(Boolean));
-    const rows = parseWingetTable(r.out)
-      .filter((x) => !isVlcName(x.name || '', x.id || ''))
-      .map((x) => {
-        const inLedger = ledgerIds.has(String(x.id || '').toLowerCase());
-        return { ...x, origin: inLedger ? 'toolbox' : 'system', originLabel: inLedger ? '工具箱安装' : '本机已有' };
-      });
-    return { available: true, rows, error: r.code === 0 ? '' : (r.err || r.out).slice(-300) };
+    const rows = parseWingetTable(r.out);
+    // 2026-11-28-12：可更新只检测工具箱内安装的东西——按台账的
+    // wingetId 过滤，系统里用户自己装的软件即使有更新也不列出。
+    const ids = new Set(loadToolboxApps().map((a) => String(a.wingetId || '').toLowerCase()).filter(Boolean));
+    return { available: true, rows: rows.filter((x) => ids.has(String(x.id || '').toLowerCase())), error: r.code === 0 ? '' : (r.err || r.out).slice(-300) };
   });
-  ipcMain.handle('winget-install', async (_e, id, meta) => {
+  ipcMain.handle('winget-install', (_e, id, meta) => {
     if (!wingetAvailable()) return { ok: false, error: 'winget 只能在 Windows 上用' };
-    // 2026-11-28-14：先查本机是否已装（注册表 / winget list，按显示名
-    // 换算，Brave 这类显示名与 wingetId 对不上的也能查到）——已装就
-    // 直接显示已安装，不再重复装。
-    const already = await findInstalledEntry(String(id));
-    if (already) return { ok: true, alreadyInstalled: true, name: already.name || String(id), version: already.version || '' };
     const m = (meta && typeof meta === 'object') ? meta : {};
     const recordApp = { key: String(m.key || `winget:${id}`), name: String(m.name || id), kind: String(m.kind || ''), wingetId: String(id), exe: '', installLocation: '' };
     // 2026-11-28-9，第 6 项：微软商店源的包（Microsoft To Do）必须带
@@ -11044,14 +10720,14 @@ function registerIpc() {
     if (String(m.source || '') === 'msstore') args.push('--source', 'msstore');
     return { ok: true, ...runWingetJob(`安装 ${id}`, args, { recordApp }) };
   });
-  // 2026-11-28-14（-22 批）：已安装全量列表（winget list + 注册表
-  // Uninstall 表 + 台账标注），供已安装页与软件页共用；打开 / 卸载
-  // 走下面两个口子。force=true 时重扫（60 秒缓存）。
-  ipcMain.handle('toolbox-apps-list', async (_e, force) => {
-    const rows = await listInstalledAppsFull(!!force);
+  // 2026-11-28-12：工具箱内安装的软件（台账 + 便携版 + 视频引擎），
+  // 供已安装页与软件页共用；打开 / 卸载走下面两个口子。
+  ipcMain.handle('toolbox-apps-list', async () => {
+    const rows = toolboxAppsStatus();
+    try { for (const eng of await listVideoEngines()) rows.push({ key: `engine:${eng.id}`, name: eng.name, kind: 'video-engine', source: 'video-engine', wingetId: '', found: true, path: eng.path || '', version: eng.version || '', note: '视频下载引擎 · 工具箱组件' }); } catch (e) { /* 引擎扫描失败不拦列表 */ }
     return { ok: true, rows };
   });
-  ipcMain.handle('toolbox-apps-open', async (_e, key) => toolboxOpenApp(String(key || '')));
+  ipcMain.handle('toolbox-apps-open', (_e, key) => toolboxOpenApp(String(key || '')));
   ipcMain.handle('toolbox-apps-uninstall', async (_e, key) => toolboxUninstallApp(String(key || '')));
   ipcMain.handle('toolbox-apps-remove', (_e, key) => { removeToolboxApp(String(key || '')); return { ok: true }; });
   ipcMain.handle('installed-open-dir', (_e, id) => installedOpenDir(String(id || '')));
@@ -11102,8 +10778,8 @@ function registerIpc() {
   ipcMain.handle('browser-launch', () => launchBrowser());
 
   /* ---- v1.4.0：应用列表、默认应用、界面内设置 ---- */
-  ipcMain.handle('player-apps', async () => playerAppsStatus());
-  ipcMain.handle('browser-apps', async () => browserAppsStatus());
+  ipcMain.handle('player-apps', () => playerAppsStatus());
+  ipcMain.handle('browser-apps', () => browserAppsStatus());
   ipcMain.handle('launch-player', (_e, kind, target) => launchPlayerApp(String(kind || 'vlc'), target ? String(target) : ''));
   ipcMain.handle('launch-browser-app', (_e, kind, url) => openWithDefaultBrowser(url ? String(url) : '', String(kind || 'chromium')));
   ipcMain.handle('pick-media', async () => {
@@ -11351,13 +11027,10 @@ function registerIpc() {
     if (String(m0.source || '') === 'msstore') mainArgs.push('--source', 'msstore');
     const r = await runWinget(mainArgs, 300000);
     steps.push({ id: String(mainId), kind: '本体', ok: r.code === 0, error: r.code === 0 ? '' : (r.err || r.out).slice(-300) });
-    // 2026-11-28-14：本体装成功先真实核验再记台账（与 winget-install
-    // 同一条 verifyInstalledApp），核验不到判失败、不记台账。
+    // 2026-11-28-12：本体装成功才记台账（依赖不记），meta 里带 key/name/kind。
     if (r.code === 0) {
       const m = (meta && typeof meta === 'object') ? meta : {};
-      const v = await verifyInstalledApp({ key: String(m.key || `winget:${mainId}`), name: String(m.name || mainId), kind: String(m.kind || ''), wingetId: String(mainId) });
-      if (!v.ok) return { ok: false, steps, error: `本体安装程序已退出，但在本机上没找到「${mainId}」（winget list / 注册表均未确认），未记为已安装。` };
-      recordToolboxApp({ key: String(m.key || `winget:${mainId}`), name: v.name || String(m.name || mainId), kind: String(m.kind || ''), wingetId: String(mainId), exe: v.exe, installLocation: v.installLocation, version: v.version || '' });
+      recordToolboxApp({ key: String(m.key || `winget:${mainId}`), name: String(m.name || mainId), kind: String(m.kind || ''), wingetId: String(mainId), exe: '', installLocation: '' });
     }
     return { ok: r.code === 0, steps, error: r.code === 0 ? '' : (r.err || r.out).slice(-300) };
   });
@@ -11428,44 +11101,6 @@ function registerIpc() {
 
   /* ---- 窗口与系统（2026-11-26-3）：自定义标题栏按钮与窗口状态 ---- */
   ipcMain.handle('window-minimize', () => { try { if (mainWin && !mainWin.isDestroyed()) mainWin.minimize(); } catch (e) { /* 跳过 */ } return { ok: true }; });
-  /* 2026-11-28-14（-22 批）：窗口边缘拖拽调大小与长按空白拖动窗口——
-   * 渲染层 .win-edge 手柄与长按拖动走这三个 IPC，作用在发来请求的
-   * 那个窗口（主窗口或屏幕翻译浮窗），按该窗口的最小尺寸与所在
-   * 显示器工作区夹取，不许拖出屏幕外。 */
-  ipcMain.handle('window-get-bounds', (e) => {
-    const win = (e && e.sender && BrowserWindow.fromWebContents(e.sender)) || mainWin;
-    if (!win || win.isDestroyed()) return null;
-    return win.getBounds();
-  });
-  ipcMain.handle('window-set-bounds', (e, bounds) => {
-    const win = (e && e.sender && BrowserWindow.fromWebContents(e.sender)) || mainWin;
-    if (!win || win.isDestroyed() || !bounds || typeof bounds !== 'object') return { ok: false };
-    const [minW, minH] = win.getMinimumSize();
-    let { x, y, width, height } = bounds;
-    width = Math.max(Number(minW) || 0, Math.round(Number(width) || 0));
-    height = Math.max(Number(minH) || 0, Math.round(Number(height) || 0));
-    x = Math.round(Number(x) || 0); y = Math.round(Number(y) || 0);
-    try {
-      const area = screen.getDisplayMatching({ x, y, width, height }).workArea;
-      width = Math.min(width, area.width); height = Math.min(height, area.height);
-      x = Math.min(Math.max(x, area.x - width + 80), area.x + area.width - 80);
-      y = Math.min(Math.max(y, area.y - height + 80), area.y + area.height - 80);
-    } catch (err) { /* 工作区读不到不夹取 */ }
-    try { win.setBounds({ x, y, width, height }); } catch (err) { return { ok: false, error: err.message || String(err) }; }
-    return { ok: true, bounds: win.getBounds() };
-  });
-  ipcMain.handle('window-move-to', (e, x, y) => {
-    const win = (e && e.sender && BrowserWindow.fromWebContents(e.sender)) || mainWin;
-    if (!win || win.isDestroyed()) return { ok: false };
-    try {
-      const b = win.getBounds();
-      const area = screen.getDisplayMatching(b).workArea;
-      const nx = Math.min(Math.max(Math.round(Number(x) || 0), area.x - b.width + 80), area.x + area.width - 80);
-      const ny = Math.min(Math.max(Math.round(Number(y) || 0), area.y - b.height + 80), area.y + area.height - 80);
-      win.setPosition(nx, ny);
-      return { ok: true, x: nx, y: ny };
-    } catch (err) { return { ok: false, error: err.message || String(err) }; }
-  });
   ipcMain.handle('window-maximize', () => {
     try {
       if (!mainWin || mainWin.isDestroyed()) return { ok: false, maximized: false };
@@ -11474,6 +11109,27 @@ function registerIpc() {
     } catch (e) { return { ok: false, error: e.message || String(e) }; }
   });
   ipcMain.handle('window-close', () => { try { if (mainWin && !mainWin.isDestroyed()) mainWin.close(); } catch (e) { /* 跳过 */ } return { ok: true }; });
+  /* 2026-11-28-7：菜单分离为独立窗口（见 openMenuWindow）。
+   * menu-navigate 由菜单窗口发来，主进程转发给主窗口切页；
+   * menu-pin-toggle 切菜单窗口的置顶状态。 */
+  ipcMain.handle('menu-detach-open', () => openMenuWindow());
+  ipcMain.handle('menu-detach-close', () => closeMenuWindow());
+  ipcMain.handle('menu-navigate', (_e, key) => {
+    const k = String(key || '');
+    sendToRenderer('menu-navigate', { menu: k });
+    return { ok: true };
+  });
+  ipcMain.handle('menu-pin-toggle', () => {
+    if (!menuWin || menuWin.isDestroyed()) return { ok: false, error: '菜单窗口未打开' };
+    try {
+      const next = !menuWin.isAlwaysOnTop();
+      menuWin.setAlwaysOnTop(next);
+      const c = getConfig();
+      c.menuWindowPinned = next;
+      saveConfig(c);
+      return { ok: true, pinned: next };
+    } catch (e) { return { ok: false, error: e.message || String(e) }; }
+  });
   ipcMain.handle('window-status', () => {
     const crashes = readJsonFile('crash-log.json', []);
     const powerLog = readJsonFile('power-log.json', []);
@@ -12197,7 +11853,7 @@ async function runSelfTest() {
   // 2026-11-27-10，第 10 项（补做）：左侧菜单已删“工具管理”，自测里去工具
   // 管理页改走 openMenuItem('tools')（总览卡片同路），不再点已不存在的菜单项。
   const gotoTools = async () => {
-    await js(`openMenuItem('tools', { toggle: false });`);
+    await js(`openMenuItem('tools');`);
     await new Promise((r) => setTimeout(r, 800));
   };
   const nativeCheck = {};
@@ -12485,7 +12141,7 @@ async function runSelfTest() {
   nativeCheck.defaultSelectsOnlyInstalled = await js(`(async () => { const p = await window.toolbox.playerApps(); const b = await window.toolbox.browserApps(); const pOpts = [...document.querySelectorAll('#default-player option')].map((o) => o.value); const bOpts = [...document.querySelectorAll('#default-browser option')].map((o) => o.value); return { playerOk: pOpts.every((v) => !v || (p[v] && p[v].found)), browserOk: bOpts.every((v) => !v || v === 'chromium' || (b[v] && b[v].found)), chromiumInBrowserSelect: bOpts.includes('chromium'), playerOpts: pOpts.join(','), browserOpts: bOpts.join(',') }; })()`);
   // 侧栏「新对话」：走 openMenuItem('newchat') 真触发，应新建一个对话
   const chatsBeforeBottomNew = getAgentChats().length;
-  await js(`openMenuItem('newchat', { toggle: false })`);
+  await js(`openMenuItem('newchat')`);
   await new Promise((r) => setTimeout(r, 800));
   nativeCheck.bottomNewChatScreen = await js(`document.querySelector('.screen.active')?.id`);
   nativeCheck.chatsAfterBottomNew = getAgentChats().length;
@@ -14445,119 +14101,6 @@ async function runSelfTest() {
     } catch (e) { r.error = e.message || String(e); }
     return r;
   })();
-  // 2026-11-28-14（-22 批）：安装核验——mock winget：进度解析纯函数、
-  // 失败解释、安装成功核验到才记台账、核验不到判失败不记台账、已装
-  // Brave 不重复装、升级不过滤台账。mock 只在自测里设
-  // globalThis.__wingetMock，正常运行恒为 undefined；组内用完清除
-  // 并恢复台账快照、清 systemInstalledCache。
-  nativeCheck.installVerify20261128 = await (async () => {
-    const r = {};
-    const snapApps = loadToolboxApps();
-    const waitJob = async (jobId, ms = 10000) => {
-      const t0 = Date.now();
-      for (;;) {
-        const j = wingetJobs.get(jobId);
-        if (j && j.status !== 'running') return j;
-        if (Date.now() - t0 > ms) return j || null;
-        await new Promise((res) => setTimeout(res, 100));
-      }
-    };
-    try {
-      // 1) 进度解析纯函数。
-      const pd = parseWingetProgress('Downloading 42%');
-      r.progressDownload = !!(pd && pd.stage === '下载中' && pd.pct === 42);
-      const pi = parseWingetProgress('正在安装 Brave');
-      r.progressInstall = !!(pi && pi.stage === '安装中' && pi.pct === null);
-      const pv = parseWingetProgress('Verifying 100%');
-      r.progressVerify = !!(pv && pv.stage === '验证中' && pv.pct === 100);
-      const pDone = parseWingetProgress('Successfully installed');
-      r.progressDone = !!(pDone && pDone.stage === '已完成');
-      r.progressNone = parseWingetProgress('some unrelated line') === null;
-      // 2) 失败解释：只映射已知报错文本，未知返回空串。
-      r.explainSource = /源/.test(explainWingetFailure('Failed to get source 0x8a15', 1));
-      r.explainAdmin = /管理员/.test(explainWingetFailure('Access is denied, 需要管理员权限', 1));
-      r.explainCancelled = /取消/.test(explainWingetFailure('0x800704c7', 1));
-      r.explainNotFound = /找不到/.test(explainWingetFailure('No package found matching input criteria', 1));
-      r.explainUnknownEmpty = explainWingetFailure('weird gibberish 12345', 1) === '';
-      // 3) mock 环境：Brave 与 7-Zip 已装（winget list + 注册表），
-      // Notepad++ 只有注册表行（供安装核验带回安装目录），升级里
-      // 有 7-Zip 与 VLC（VLC 必须被排除）。
-      globalThis.__wingetMock = {
-        list: {
-          'Brave.Brave': { name: 'Brave', version: '1.60.0' },
-          '7zip.7zip': { name: '7-Zip', version: '23.01' },
-        },
-        upgradeRows: [
-          { name: '7-Zip', id: '7zip.7zip', version: '23.01', available: '24.09', source: 'winget' },
-          { name: 'VLC media player', id: 'VideoLAN.VLC', version: '3.0.0', available: '3.0.1', source: 'winget' },
-        ],
-        registryRows: [
-          { name: 'Brave', version: '1.60.0', installLocation: 'C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application', uninstallString: '' },
-          { name: '7-Zip 23.01 (x64)', version: '23.01', installLocation: 'C:\\Program Files\\7-Zip', uninstallString: '' },
-          { name: 'Notepad++', version: '8.6.0', installLocation: 'C:\\Program Files\\Notepad++', uninstallString: '' },
-        ],
-        install: { code: 0, lines: ['Found Brave [Brave.Brave]', 'Downloading 42%', 'Installing', 'Successfully installed'], installedRow: { name: 'Brave', id: 'Brave.Brave', version: '1.60.0' } },
-      };
-      systemInstalledCache = { at: 0, rows: null };
-      // 4) 已装 Brave：winget-install 前置检查直接返回 alreadyInstalled，
-      // 不起任务、不重复装（走真实 IPC）。
-      const already = await js(`(async () => window.toolbox.wingetInstall('Brave.Brave', { key: 'brave', name: 'Brave', kind: 'browser' }))()`);
-      r.braveAlreadyInstalled = !!(already && already.ok && already.alreadyInstalled === true);
-      r.braveNotRecordedTwice = loadToolboxApps().filter((a) => String(a.wingetId || '') === 'Brave.Brave').length === 0;
-      // 5) 全量列表（走真实 IPC，force 重扫）：Brave 与 7-Zip 都在，
-      // Brave 标本机已有（台账里没有它），VLC 不出现。
-      const listed = await js(`(async () => window.toolbox.toolboxAppsList(true))()`);
-      const rows = (listed && listed.rows) || [];
-      const braveRow = rows.find((x) => String(x.wingetId || '') === 'Brave.Brave');
-      const sevenRow = rows.find((x) => String(x.wingetId || '') === '7zip.7zip');
-      r.fullListHasBrave = !!(braveRow && braveRow.found === true && braveRow.origin === 'system' && braveRow.originLabel === '本机已有');
-      r.fullListBraveLoc = !!(braveRow && String(braveRow.installLocation || '').includes('BraveSoftware'));
-      r.fullListHas7zip = !!(sevenRow && sevenRow.found === true);
-      r.fullListNoVlc = !rows.some((x) => isVlcName(x.name || '', x.wingetId || ''));
-      // 6) 升级不过滤台账（走真实 IPC）：7-Zip 不在台账里，仍在升级
-      // 列表里，标本机已有；VLC 被排除。
-      const up = await js(`(async () => window.toolbox.wingetUpgrades())()`);
-      const upRows = (up && up.rows) || [];
-      const upSeven = upRows.find((x) => String(x.id || '') === '7zip.7zip');
-      r.upgradeNotFilteredByLedger = !!(upSeven && upSeven.origin === 'system' && upSeven.originLabel === '本机已有');
-      r.upgradeNoVlc = !upRows.some((x) => isVlcName(x.name || '', x.id || ''));
-      // 7) 安装成功核验到才记台账：mock 装 Notepad++（code 0 + 装完
-      // winget list 能查到 + 注册表有安装目录），任务 done、台账带
-      // 真实安装目录与版本号，全量列表里合并标“工具箱安装”。
-      globalThis.__wingetMock.install = { code: 0, lines: ['Found Notepad++ [Notepad++.Notepad++]', 'Downloading 42%', 'Installing', 'Successfully installed'], installedRow: { name: 'Notepad++', id: 'Notepad++.Notepad++', version: '8.6.0' } };
-      const okJob = runWingetJob('安装 Notepad++.Notepad++', ['install', '--id', 'Notepad++.Notepad++', '--accept-source-agreements', '--accept-package-agreements', '--silent'], { recordApp: { key: 'selftest-npp', name: 'Notepad++', kind: 'tool', wingetId: 'Notepad++.Notepad++', exe: '', installLocation: '' } });
-      const okDone = await waitJob(okJob.jobId);
-      r.installVerifiedDone = !!(okDone && okDone.status === 'done' && okDone.pct === 100 && okDone.stage === '已完成');
-      const recorded = loadToolboxApps().find((a) => a.key === 'selftest-npp');
-      r.installRecordedWithLoc = !!(recorded && String(recorded.installLocation || '') === 'C:\\Program Files\\Notepad++' && String(recorded.version || '') === '8.6.0');
-      const rowsAfter = await listInstalledAppsFull(true);
-      const nppRow = rowsAfter.find((x) => String(x.wingetId || '') === 'Notepad++.Notepad++');
-      r.installMergedToolboxOrigin = !!(nppRow && nppRow.origin === 'toolbox' && nppRow.originLabel === '工具箱安装' && nppRow.found === true);
-      // 8) 核验不到判失败不记台账：mock 装 Ghost（code 0 但装完
-      // winget list / 注册表都查不到），任务 failed、日志写明没找到、
-      // 台账里没有它。
-      globalThis.__wingetMock.install = { code: 0, lines: ['Found Ghost [Ghost.Ghost]', 'Downloading 100%', 'Successfully installed'] };
-      const badJob = runWingetJob('安装 Ghost.Ghost', ['install', '--id', 'Ghost.Ghost', '--accept-source-agreements', '--accept-package-agreements', '--silent'], { recordApp: { key: 'selftest-ghost', name: 'Ghost', kind: 'tool', wingetId: 'Ghost.Ghost', exe: '', installLocation: '' } });
-      const badDone = await waitJob(badJob.jobId);
-      r.installUnverifiedFailed = !!(badDone && badDone.status === 'failed' && (badDone.log || []).join('\n').includes('没找到'));
-      r.installUnverifiedNotRecorded = !loadToolboxApps().some((a) => a.key === 'selftest-ghost');
-      // 9) 安装失败透出真实原因：mock 退出码 1 + 源失败文本，任务
-      // failed、日志含退出码与白话原因。
-      globalThis.__wingetMock.install = { code: 1, lines: ['Failed to get source', 'Error 0x8a15: source failed'] };
-      const failJob = runWingetJob('安装 Ghost.Ghost', ['install', '--id', 'Ghost.Ghost', '--accept-source-agreements', '--accept-package-agreements', '--silent'], { recordApp: { key: 'selftest-ghost2', name: 'Ghost', kind: 'tool', wingetId: 'Ghost.Ghost', exe: '', installLocation: '' } });
-      const failDone = await waitJob(failJob.jobId);
-      const failLog = (failDone && failDone.log) ? failDone.log.join('\n') : '';
-      r.installFailedShowsCode = !!(failDone && failDone.status === 'failed' && /退出码 1/.test(failLog));
-      r.installFailedShowsReason = /白话原因/.test(failLog) && /源/.test(failLog);
-      r.installFailedNotRecorded = !loadToolboxApps().some((a) => a.key === 'selftest-ghost2');
-    } catch (e) { r.error = e.message || String(e); }
-    finally {
-      try { delete globalThis.__wingetMock; } catch (e) { /* 忽略 */ }
-      try { systemInstalledCache = { at: 0, rows: null }; } catch (e) { /* 忽略 */ }
-      try { saveToolboxApps(snapApps); } catch (e) { /* 忽略 */ }
-    }
-    return r;
-  })();
   // 2026-11-28-12：第 8 项——右侧顶栏可拖动（计算样式或样式表规则任一
   // 为准；按钮等交互元素必须是 no-drag）。
   nativeCheck.dragRegion20261128 = await js(`(() => { const heads = [...document.querySelectorAll('.screen-head')]; const ruleDrag = [...document.styleSheets].some((s) => { try { return [...s.cssRules].some((x) => x.cssText && x.cssText.includes('.screen-head') && x.cssText.includes('-webkit-app-region: drag')); } catch (e) { return false; } }); const headDrag = heads.length > 0 && heads.every((h) => { const cs = getComputedStyle(h).webkitAppRegion; return cs === 'drag' || ruleDrag; }); const btn = document.querySelector('#screen-browser > .screen-head [data-nav="back"]'); const btnCs = btn ? getComputedStyle(btn).webkitAppRegion : ''; const btnRule = [...document.styleSheets].some((s) => { try { return [...s.cssRules].some((x) => x.cssText && x.cssText.includes('.screen-head') && x.cssText.includes('no-drag')); } catch (e) { return false; } }); const tabsEl = document.querySelector('.tabs'); const tabsCs = tabsEl ? getComputedStyle(tabsEl).webkitAppRegion : ''; const tabsRule = [...document.styleSheets].some((s) => { try { return [...s.cssRules].some((x) => x.cssText && /^\.tabs\s*\{/.test(x.cssText) && x.cssText.includes('-webkit-app-region: drag')); } catch (e) { return false; } }); return { headDrag, backBtnNoDrag: btnCs === 'no-drag' || btnRule, headsCount: heads.length, tabsDrag: tabsCs === 'drag' || tabsRule }; })()`);
@@ -15243,23 +14786,6 @@ async function runSelfTest() {
       r.deadHandlersGone = !/ipcMain\.handle\('winget-installed'/.test(mainSrc)
         && !/ipcMain\.handle\('video-sniff'/.test(mainSrc) && !/ipcMain\.handle\('pioneer-ip-check'/.test(mainSrc)
         && !/ipcMain\.handle\('system-status'/.test(mainSrc);
-      // 10) 2026-11-28-14（-22 批）：菜单分离/收起已彻底删除——主进程
-      // 无菜单窗口函数与 IPC，渲染层无分离/收起分支与按钮，样式无
-      // 分离/收起规则，preload 无菜单桥（断言用代码级写法，注释里
-      // 的说明文字不算）。
-      r.menuDetachGoneMain = !/function openMenuWindow\(/.test(mainSrc) && !/function closeMenuWindow\(/.test(mainSrc)
-        && !/function restoreMenuWindow\(/.test(mainSrc) && !new RegExp('let\\s+menu' + 'Win').test(mainSrc)
-        && !/ipcMain\.handle\('menu-detach-open'/.test(mainSrc) && !/ipcMain\.handle\('menu-navigate'/.test(mainSrc)
-        && !/ipcMain\.handle\('menu-pin-toggle'/.test(mainSrc) && !new RegExp('void\\s+restore' + 'MenuWindow').test(mainSrc);
-      r.menuDetachGoneRenderer = !/const IS_MENU_WINDOW/.test(rendererSrc) && !/function applyMenuDetached\(/.test(rendererSrc)
-        && !/window\.toolbox\.menuDetachOpen/.test(rendererSrc) && !/window\.toolbox\.menuNavigate/.test(rendererSrc)
-        && !/window\.toolbox\.menuPinToggle/.test(rendererSrc) && !/toggle\('collapsed'\)/.test(rendererSrc)
-        && !/contains\('collapsed'\)/.test(rendererSrc);
-      r.menuDetachGoneHtmlCss = !/#menu-detach/.test(html) && !/#menu-merge-back/.test(html) && !/#menu-pin/.test(html)
-        && !/#sidebar-collapse/.test(html) && !/\.menu-window/.test(css) && !/body\.menu-detached/.test(css)
-        && !/\.sidebar\.collapsed/.test(css) && !/\.recent\.collapsed/.test(css);
-      r.menuDetachGonePreload = !/menuDetachOpen/.test(preloadSrc) && !/menuNavigate/.test(preloadSrc)
-        && !/menuPinToggle/.test(preloadSrc) && !/menu-detached/.test(preloadSrc);
       // 9) 第一阶段手机远程代码未动（清理/样式改动避开它）
       // #settings-pane-phone 是 DOM 选择器写法，源码里是 id="settings-pane-phone"（无 #）
       r.phoneRemoteIntact = /function phoneRemoteQrEncode/.test(mainSrc) && /phoneRemoteStatus:/.test(preloadSrc)
@@ -15384,7 +14910,7 @@ async function runSelfTest() {
       closeScreenTranslateOverlay();
       r.overlayClosed = !screenTranslateOverlayWin;
       // 11) 菜单入口：点菜单项 → 覆盖层打开（轮巡已配好）
-      await js(`(async () => { await openMenuItem('screentranslate', { toggle: false }); return true; })()`);
+      await js(`(async () => { await openMenuItem('screentranslate'); return true; })()`);
       await new Promise((res) => setTimeout(res, 500));
       r.menuOpensOverlay = !!(screenTranslateOverlayWin && !screenTranslateOverlayWin.isDestroyed());
       closeScreenTranslateOverlay();
@@ -15543,39 +15069,39 @@ async function runSelfTest() {
   })();
   // 2026-11-28-7：第 3 项：菜单分离——独立窗口、主窗口铺满、点击
   // 转发切页、合并恢复、未分离时图标布局随侧栏宽变。
-  // 2026-11-28-14（-22 批）：菜单开合切换——点一次打开内容区，再点
-  // 同一功能折叠（只剩菜单，窗口不关闭），点别的打开别的；组首尾用
-  // gotoScreen('home') 归位到打开态。侧栏密度探针保留（210/480/240/340px）。
-  nativeCheck.menuToggle20261128 = await (async () => {
+  nativeCheck.menuDetach20261128 = await (async () => {
     const r = {};
+    const snapDetached = !!getConfig().menuDetached;
     try {
-      await js(`gotoScreen('home');`);
-      await new Promise((res) => setTimeout(res, 300));
-      r.homeOpen = await js(`!document.body.classList.contains('content-collapsed') && document.querySelector('.screen.active')?.id === 'screen-home'`);
-      // 点“软件”打开内容区（tools 没有菜单瓦片，点它没反应，改用 apps）。
-      await clickMenu('apps');
-      await new Promise((res) => setTimeout(res, 300));
-      r.openTools = await js(`!document.body.classList.contains('content-collapsed') && document.querySelector('.screen.active')?.id === 'screen-apps'`);
-      // 再点同一功能折叠。
-      await clickMenu('apps');
-      await new Promise((res) => setTimeout(res, 300));
-      r.foldSameKey = await js(`document.body.classList.contains('content-collapsed')`);
-      // 折叠后点别的打开别的。
-      await clickMenu('browser');
-      await new Promise((res) => setTimeout(res, 300));
-      r.openOther = await js(`!document.body.classList.contains('content-collapsed') && document.querySelector('.screen.active')?.id === 'screen-browser'`);
-      // 再点同一功能折叠一次。
-      await clickMenu('browser');
-      await new Promise((res) => setTimeout(res, 300));
-      r.foldAgain = await js(`document.body.classList.contains('content-collapsed')`);
-      // 设置齿轮同样遵循开合。
-      await js(`openMenuItem('settings');`);
-      await new Promise((res) => setTimeout(res, 300));
-      r.openSettings = await js(`!document.body.classList.contains('content-collapsed') && document.querySelector('.screen.active')?.id === 'screen-settings'`);
-      await js(`openMenuItem('settings');`);
-      await new Promise((res) => setTimeout(res, 300));
-      r.foldSettings = await js(`document.body.classList.contains('content-collapsed')`);
-      // 侧栏宽变，菜单网格列数跟着变。
+      const open = await js(`(async () => window.toolbox.menuDetachOpen())()`);
+      r.detachOk = !!(open && open.ok && open.detached);
+      if (menuWin && !menuWin.isDestroyed()) {
+        await new Promise((res) => { if (menuWin.webContents.isLoading()) menuWin.webContents.once('did-finish-load', res); else res(); });
+        await new Promise((res) => setTimeout(res, 600));
+      }
+      r.menuWindowOpen = !!(menuWin && !menuWin.isDestroyed());
+      r.menuWindowUrl = menuWin ? menuWin.webContents.getURL() : '';
+      r.menuWindowIsMenu = /menu=1/.test(r.menuWindowUrl);
+      r.mainDetachedClass = await js(`document.body.classList.contains('menu-detached')`);
+      r.configPersisted = getConfig().menuDetached === true;
+      r.sidebarHidden = await js(`getComputedStyle(document.querySelector('#sidebar')).display === 'none'`);
+      // 菜单窗口点“浏览器”→主窗口切到浏览器页。先把主窗口切到
+      // 首页，避免它本来就在浏览器页造成假阳性。
+      await clickMenu('toolbox');
+      await new Promise((res) => setTimeout(res, 400));
+      if (menuWin && !menuWin.isDestroyed()) {
+        await menuWin.webContents.executeJavaScript(`(function () { const b = document.querySelector('[data-menu="browser"]'); if (b) b.click(); return !!b; })()`);
+        await new Promise((res) => setTimeout(res, 800));
+      }
+      r.navigateForwards = await js(`document.querySelector('.screen.active')?.id === 'screen-browser'`);
+      // 合并回主窗口。
+      const closed = await js(`(async () => window.toolbox.menuDetachClose())()`);
+      r.mergeOk = !!(closed && closed.ok);
+      await new Promise((res) => setTimeout(res, 500));
+      r.menuWindowClosed = !menuWin;
+      r.mainRestored = await js(`!document.body.classList.contains('menu-detached') && getComputedStyle(document.querySelector('#sidebar')).display !== 'none'`);
+      r.configCleared = getConfig().menuDetached === false;
+      // 未分离时：侧栏宽变，菜单网格列数跟着变。
       // 2026-11-28-12：断点重调——纯图标只在 <220px（探针用 210），
       // 默认 240px 是 3 列图标+文字，300–379px 4 列，>=380px 5 列。
       await js(`applySidebarWidth(210);`);
@@ -15591,8 +15117,9 @@ async function runSelfTest() {
       await new Promise((res) => setTimeout(res, 400));
       r.density340FourCols = await js(`(function () { const g = document.querySelector('#menu-grid'); if (!g) return false; return getComputedStyle(g).gridTemplateColumns.split(' ').filter(Boolean).length === 4; })()`);
     } catch (e) { r.error = e.message || String(e); }
-    try { await js(`gotoScreen('home');`); } catch (e) { /* 忽略 */ }
+    try { closeMenuWindow(); } catch (e) { /* 忽略 */ }
     try { await js(`applySidebarWidth(240);`); } catch (e) { /* 忽略 */ }
+    try { if (snapDetached) await js(`(async () => window.toolbox.menuDetachOpen())()`); } catch (e) { /* 忽略 */ }
     return r;
   })();
   // 2026-11-28-7：第 4 项：账号管理——凭证/密码/API 三种类型、旧
@@ -15905,7 +15432,28 @@ async function runSelfTest() {
       await new Promise((res) => setTimeout(res, 400));
       await js(`restoreDefaultWebview();`);
       r.restored = await js(`!document.querySelector('#chrome-view').classList.contains('account-sized')`);
+      const mainBefore = { size: mainWin.getSize(), pos: mainWin.getPosition() };
+      const open = await js(`(async () => window.toolbox.menuDetachOpen())()`);
+      r.menuOpened = !!(open && open.ok);
+      if (menuWin && !menuWin.isDestroyed()) {
+        await new Promise((res) => { if (menuWin.webContents.isLoading()) menuWin.webContents.once('did-finish-load', res); else res(); });
+        await new Promise((res) => setTimeout(res, 500));
+        const menuBefore = { size: menuWin.getSize(), pos: menuWin.getPosition() };
+        menuWin.setSize(menuBefore.size[0] + 60, menuBefore.size[1] + 60);
+        menuWin.setPosition(menuBefore.pos[0] + 40, menuBefore.pos[1] + 40);
+        await new Promise((res) => setTimeout(res, 500));
+        const mainAfter = { size: mainWin.getSize(), pos: mainWin.getPosition() };
+        r.menuResizeIndependent = mainAfter.size[0] === mainBefore.size[0] && mainAfter.size[1] === mainBefore.size[1] && mainAfter.pos[0] === mainBefore.pos[0] && mainAfter.pos[1] === mainBefore.pos[1];
+        r.menuMoved = menuWin.getPosition()[0] !== menuBefore.pos[0];
+        r.menuResized = menuWin.getSize()[0] !== menuBefore.size[0];
+        const savedSize = menuWin.getSize();
+        await js(`(async () => window.toolbox.menuDetachClose())()`);
+        await new Promise((res) => setTimeout(res, 500));
+        const cfg = getConfig();
+        r.menuBoundsPersisted = !!(cfg.menuWindowBounds && Math.abs(Number(cfg.menuWindowBounds.width) - savedSize[0]) <= 2);
+      }
     } catch (e) { r.error = e.message || String(e); }
+    try { closeMenuWindow(); } catch (e) { /* 忽略 */ }
     try { await js(`restoreDefaultWebview();`); } catch (e) { /* 忽略 */ }
     return r;
   })();
@@ -16107,6 +15655,24 @@ async function runSelfTest() {
       await js(`document.querySelector('#setting-layout-reset')?.click();`);
       await new Promise((res) => setTimeout(res, 500));
       r.resetWorks = await js(`Math.abs(document.querySelector('#sidebar').offsetWidth - 240) <= 2 && window.toolbox.getZoomFactor().zoom === 1`);
+    } catch (e) { r.error = e.message || String(e); }
+    return r;
+  })();
+  // 2026-11-28-9，第 8 项：菜单窗口只留原生标题栏一套窗口控制——
+  // 菜单窗口模式里应用内三键与侧栏头藏掉，合并/置顶可见；主窗口三键不受影响。
+  nativeCheck.menuWindowSingleControl20261128 = await (async () => {
+    const r = {};
+    try {
+      await js(`document.documentElement.classList.add('menu-window'); document.body.classList.add('menu-window');`);
+      await new Promise((res) => setTimeout(res, 300));
+      r.menuHidesWinControls = await js(`getComputedStyle(document.querySelector('#win-controls')).display === 'none'`);
+      r.menuHidesSidebarHead = await js(`getComputedStyle(document.querySelector('#sidebar-head')).display === 'none'`);
+      r.menuShowsMergePin = await js(`getComputedStyle(document.querySelector('#menu-merge-back')).display !== 'none' && getComputedStyle(document.querySelector('#menu-pin')).display !== 'none'`);
+      await js(`document.documentElement.classList.remove('menu-window'); document.body.classList.remove('menu-window');`);
+      await new Promise((res) => setTimeout(res, 300));
+      r.mainKeepsWinControls = await js(`getComputedStyle(document.querySelector('#win-controls')).display !== 'none'`);
+      const mainSrc = fs.readFileSync(path.join(__dirname, 'main.js'), 'utf8');
+      r.titleSetAfterLoad = /menuWin\.webContents\.once\('did-finish-load'/.test(mainSrc) && /setTitle\('工具箱菜单'\)/.test(mainSrc);
     } catch (e) { r.error = e.message || String(e); }
     return r;
   })();
@@ -16583,6 +16149,7 @@ async function runSelfTest() {
       r.buttonsExist = await js(`['#win-min', '#win-max', '#win-close'].every((s) => !!document.querySelector(s))`);
       r.buttonsVisible = await js(`['#win-min', '#win-max', '#win-close'].every((s) => { const b = document.querySelector(s); if (!b) return false; const cs = getComputedStyle(b); return cs.display !== 'none' && cs.visibility !== 'hidden'; })`);
       r.buttonsNotCovered = await js(`['#win-min', '#win-max', '#win-close'].every((s) => { const b = document.querySelector(s); if (!b) return false; const rc = b.getBoundingClientRect(); const el = document.elementFromPoint(rc.left + rc.width / 2, rc.top + rc.height / 2); return el === b || (el && b.contains(el)); })`);
+      r.notMenuWindow = await js(`!document.body.classList.contains('menu-window')`);
       // 最小化：点按钮 → 轮询 isMinimized；不变就直调 IPC 再看。
       const wasMinimized = mainWin.isMinimized();
       await js(`document.querySelector('#win-min').click();`);
@@ -16855,14 +16422,8 @@ async function runSelfTest() {
   // 无窗口管理器，原生拖拽手势测不了；验渲染层条件：窗口选项
   // （resizable、transparent 对应的背景色）、四边 2px 处不命中拖拽区
   // 或内容层。透明窗口是真机首要怀疑对象，设置页已给提示。
-  // 2026-11-28-14（-22 批）：窗口四边+四角拖拽调大小——渲染层 8 个
-  // .win-edge 手柄（四边 8px、四角 12×12）+ computeResizeBounds 纯函数
-  // + 合成 pointer 拖动使窗口尺寸真实变化；windowTransparent 默认已
-  // 改为 false；顶边探针与宽屏探针并入本组（原 menuDetachLayout 已删，
-  // 菜单分离不再存在）。沙盒无窗口管理器，系统边缘只验接线，真机验。
   nativeCheck.windowEdgeResize20261128 = await (async () => {
     const r = {};
-    const origBounds = mainWin.getBounds();
     try {
       r.mainResizable = mainWin.isResizable() === true;
       const bg = mainWin.getBackgroundColor();
@@ -16873,263 +16434,98 @@ async function runSelfTest() {
       r.transparentMatchesConfig = getConfig().windowTransparent !== false
         ? String(bg) === '#000000'
         : String(bg) === '#ffffff';
-      // 透明默认 false：源码默认值已改（只验源码，不依赖本机旧配置）。
-      const mainSrc = fs.readFileSync(__filename, 'utf8');
-      r.transparentDefaultFalse = /windowTransparent:\s*false/.test(mainSrc);
-      // 8 个手柄存在、光标对、四边 8px、四角 12×12。
-      r.handlesExist = await js(`['n','s','e','w','ne','nw','se','sw'].every((d) => !!document.querySelector('.win-edge[data-resize="' + d + '"]'))`);
-      r.handlesCursor = await js(`(function () { const m = { n: 'ns-resize', s: 'ns-resize', e: 'ew-resize', w: 'ew-resize', ne: 'nesw-resize', nw: 'nwse-resize', se: 'nwse-resize', sw: 'nesw-resize' }; return Object.entries(m).every(([d, c]) => { const el = document.querySelector('.win-edge[data-resize="' + d + '"]'); return el && getComputedStyle(el).cursor === c; }); })()`);
-      r.handlesSize = await js(`(function () { const n = document.querySelector('.win-edge[data-resize="n"]'); const se = document.querySelector('.win-edge[data-resize="se"]'); if (!n || !se) return false; const nr = n.getBoundingClientRect(); const sr = se.getBoundingClientRect(); return Math.round(nr.height) === 8 && Math.round(sr.width) === 12 && Math.round(sr.height) === 12; })()`);
-      // 四边/四角探针（2px 处）命中手柄，不是吸顶头也不是内容。
-      const probes = await js(`(function () {
+      const edges = await js(`(function () {
         const W = window.innerWidth, H = window.innerHeight;
-        const pts = { top: [Math.floor(W / 2), 2], bottom: [Math.floor(W / 2), H - 2], left: [2, 100], right: [W - 2, 100], nw: [2, 2], ne: [W - 2, 2], sw: [2, H - 2], se: [W - 2, H - 2] };
-        const out = {};
-        for (const [k, [x, y]] of Object.entries(pts)) {
+        const pts = [[2, 100], [W - 2, 100], [Math.floor(W / 2), 2], [Math.floor(W / 2), H - 2]];
+        return pts.map(([x, y]) => {
           const el = document.elementFromPoint(x, y);
-          out[k] = !!(el && el.closest && el.closest('.win-edge'));
-        }
-        return out;
+          if (!el) return 'null';
+          const region = (getComputedStyle(el).webkitAppRegion || getComputedStyle(el)['-webkit-app-region'] || '').toLowerCase();
+          // inHead 记字符串（不是布尔）：计数口径里布尔叶都是断言，
+          // 这里只是诊断数据，'yes'/'no' 不进 false 计数。
+          return { tag: el.tagName, cls: (typeof el.className === 'string' ? el.className : ''), region, inHead: el.closest('.screen-head') ? 'yes' : 'no' };
+        });
       })()`);
-      r.edgeProbes = probes;
-      r.edgesHitHandles = !!probes && Object.values(probes).every(Boolean);
-      // 纯函数：东扩、西扩（带 x 移动）、最小宽夹取。
-      r.computeResizePure = await js(`(function () { const a = computeResizeBounds({ x: 100, y: 100, width: 1000, height: 700 }, 'e', 60, 0); const b = computeResizeBounds({ x: 100, y: 100, width: 1000, height: 700 }, 'w', -60, 0); const c = computeResizeBounds({ x: 100, y: 100, width: 1000, height: 700 }, 'e', -500, 0); return a.width === 1060 && b.width === 1060 && b.x === 40 && c.width === 900; })()`);
-      // 主进程 setBounds 直调：尺寸真实变化。
+      r.edges = edges;
+      r.noEdgeDragRegion = Array.isArray(edges) && edges.every((e) => e && e.region !== 'drag' && e.inHead !== 'yes');
+      r.transparentHintPresent = await js(`(function () { const c = document.querySelector('#cfg-transparent'); if (!c) return false; const row = c.closest('.card-row'); return row ? /边缘拖拽/.test(row.textContent) : false; })()`);
+    } catch (e) { r.error = e.message || String(e); }
+    return r;
+  })();
+  // 2026-11-28-10：第 3 项：菜单分离布局——主窗口铺满、边缘不留拖拽
+  // 区、菜单窗口首开位置贴主窗口右侧；原生边缘拖拽沙盒无窗口管理器
+  // 测不了，验渲染层条件（isResizable、setBounds、顶边 6px 空隙）。
+  nativeCheck.menuDetachLayout20261128 = await (async () => {
+    const r = {};
+    const snapBounds = getConfig().menuWindowBounds;
+    const snapDetached = !!getConfig().menuDetached;
+    try {
+      r.mainResizable = mainWin.isResizable() === true;
+      const origBounds = mainWin.getBounds();
       mainWin.setBounds({ ...origBounds, width: origBounds.width + 40, height: origBounds.height + 20 });
       await new Promise((res) => setTimeout(res, 400));
       const after = mainWin.getBounds();
       r.setBoundsResizeWorks = after.width === origBounds.width + 40 && after.height === origBounds.height + 20;
       mainWin.setBounds(origBounds);
       await new Promise((res) => setTimeout(res, 300));
-      // 合成 pointer 拖动右边缘：窗口宽应真实变大（走手柄 + IPC 全链路）。
-      const beforeDrag = mainWin.getBounds();
-      await js(`(async () => {
-        const h = document.querySelector('.win-edge[data-resize="e"]');
-        const rc = h.getBoundingClientRect();
-        const cx = rc.left + rc.width / 2, cy = rc.top + rc.height / 2;
-        const opts = (x, y) => ({ bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId: 1, button: 0, isPrimary: true });
-        h.dispatchEvent(new PointerEvent('pointerdown', opts(cx, cy)));
-        await new Promise((res) => setTimeout(res, 150));
-        window.dispatchEvent(new PointerEvent('pointermove', opts(cx + 60, cy)));
-        await new Promise((res) => setTimeout(res, 300));
-        window.dispatchEvent(new PointerEvent('pointerup', opts(cx + 60, cy)));
-        return true;
-      })()`);
-      await new Promise((res) => setTimeout(res, 400));
-      const afterDrag = mainWin.getBounds();
-      r.dragEastResizes = afterDrag.width >= beforeDrag.width + 40;
-      r.dragEastMeasure = { before: beforeDrag.width, after: afterDrag.width };
-      mainWin.setBounds(origBounds);
+      // 清掉保存过的菜单窗口位置，首开应贴主窗口右侧。
+      saveConfig({ ...getConfig(), menuWindowBounds: undefined, menuDetached: false });
+      try { if (menuWin && !menuWin.isDestroyed()) menuWin.close(); } catch (e) { /* 已关 */ }
       await new Promise((res) => setTimeout(res, 300));
+      const open = await js(`(async () => window.toolbox.menuDetachOpen())()`);
+      r.detachOk = !!(open && open.ok && open.detached);
+      if (menuWin && !menuWin.isDestroyed()) {
+        await new Promise((res) => { if (menuWin.webContents.isLoading()) menuWin.webContents.once('did-finish-load', res); else res(); });
+        await new Promise((res) => setTimeout(res, 600));
+      }
+      const mainB = mainWin.getBounds();
+      const menuB = (menuWin && !menuWin.isDestroyed()) ? menuWin.getBounds() : null;
+      r.menuWindowPlacedRight = !!menuB && menuB.x >= mainB.x + mainB.width;
+      r.menuWindowBounds = menuB;
+      // 主窗口铺满：内容区左缘贴窗口左缘，空出来的菜单区是内容本身。
+      const contentRect = await js(`(function () { const c = document.querySelector('.content'); if (!c) return null; const rc = c.getBoundingClientRect(); return { left: rc.left, width: rc.width, winW: window.innerWidth }; })()`);
+      r.contentFillsLeft = !!contentRect && contentRect.left < 4 && contentRect.width >= contentRect.winW - 4;
+      r.contentRect = contentRect;
+      const vacatedHit = await js(`(function () { const el = document.elementFromPoint(10, 100); if (!el) return ''; return el.closest('.content') ? 'content' : (el.id || el.className || el.tagName); })()`);
+      r.vacatedAreaIsContent = vacatedHit === 'content';
       // 顶边空隙：滚动到底后，顶边 2px 处不是吸顶的 screen-head
-      //（是顶部拖拽手柄），30px 处才是（吸顶头停在窗口顶边下 22px：
-      // 内容区 16px 上内边距 + sticky top 6px）。
+      //（拖拽区），30px 处才是（吸顶头停在窗口顶边下 22px：内容区
+      // 16px 上内边距 + sticky top 6px）。
       await js(`gotoScreen('home');`);
       await new Promise((res) => setTimeout(res, 500));
       await js(`(function () { let s = document.querySelector('#selftest-tall-spacer'); if (!s) { s = document.createElement('div'); s.id = 'selftest-tall-spacer'; s.style.height = '2000px'; document.querySelector('#screen-home').appendChild(s); } })();`);
       const topProbe = await js(`(function () { const c = document.querySelector('.content'); if (!c) return { scrollable: false }; c.scrollTop = c.scrollHeight; const top2 = document.elementFromPoint(500, 2); const top30 = document.elementFromPoint(500, 30); const inHead = (el) => !!(el && el.closest && el.closest('.screen-head')); const head = document.querySelector('#screen-home .screen-head'); const hr = head ? head.getBoundingClientRect() : null; const tag = (el) => !el ? 'null' : (el.tagName + '.' + (typeof el.className === 'string' ? el.className : '')); return { scrollable: (c.scrollHeight > c.clientHeight) ? 'yes' : 'no', top2InHead: inHead(top2) ? 'yes' : 'no', top30InHead: inHead(top30) ? 'yes' : 'no', el2: tag(top2), el30: tag(top30), headRect: hr ? { top: Math.round(hr.top), height: Math.round(hr.height) } : null, scrollTop: c.scrollTop }; })()`);
       await js(`(function () { const s = document.querySelector('#selftest-tall-spacer'); if (s) s.remove(); const c = document.querySelector('.content'); if (c) c.scrollTop = 0; })();`);
       r.topEdgeFree = !!topProbe && topProbe.scrollable === 'yes' ? topProbe.top2InHead === 'no' : 'skipped';
-      if (r.topEdgeFree === 'skipped') markSkipped('windowEdgeResize20261128.topEdgeFree', '注入占位后首页仍滚不动、吸顶头没贴到顶边，顶边探针无意义；真机长页面验');
+      if (r.topEdgeFree === 'skipped') markSkipped('menuDetachLayout20261128.topEdgeFree', '注入占位后首页仍滚不动、吸顶头没贴到顶边，顶边探针无意义；真机长页面验');
       r.topDragStillWorks = !!topProbe && topProbe.top30InHead === 'yes';
       r.topProbe = topProbe;
       // 2026-11-28-11：照片第 1 项——宽窗口下 Pioneer 面板真实位置：
-      // 旧断言按分离布局写（侧栏隐藏、左缘 ≤32px）；分离已取消，现在
-      // 侧栏常驻，面板左缘应在侧栏右缘之后（240 + 分隔条 5 + 内容区
-      // 左内边距 24 ≈ 269），且铺到右缘只剩 24px 内边距，不许居中留
-      // 470px 黑边。量面板 getBoundingClientRect().left 与宽度。
+      // 旧断言只量 .content（1000px 宽时就通过），没量 .screen 的
+      // 980px 上限；分离 + 1920 宽时面板居中，两边各留约 470px 黑边。
+      // 这次量面板 getBoundingClientRect().left（内容区左内边距 24px，
+      // 容差 8px）与宽度，不只验元素命中。
       const wideBounds = mainWin.getBounds();
       mainWin.setBounds({ ...wideBounds, width: 1600, height: 900 });
       await new Promise((res) => setTimeout(res, 400));
       await js(`gotoScreen('proxy');`);
       await new Promise((res) => setTimeout(res, 500));
       const proxyRect = await js(`(function () { const s = document.querySelector('#screen-proxy'); if (!s) return null; const rc = s.getBoundingClientRect(); return { left: Math.round(rc.left), width: Math.round(rc.width), winW: window.innerWidth }; })()`);
-      r.wideScreenLeft = !!proxyRect && proxyRect.left >= 200 && proxyRect.left <= 320;
-      r.wideScreenFills = !!proxyRect && proxyRect.width >= proxyRect.winW - proxyRect.left - 48 && proxyRect.left + proxyRect.width >= proxyRect.winW - 48;
+      r.wideScreenLeft = !!proxyRect && proxyRect.left <= 32;
+      r.wideScreenFills = !!proxyRect && proxyRect.width >= proxyRect.winW - 64;
       r.proxyRect = proxyRect;
       mainWin.setBounds(wideBounds);
       await new Promise((res) => setTimeout(res, 300));
-      r.transparentHintPresent = await js(`(function () { const c = document.querySelector('#cfg-transparent'); if (!c) return false; const row = c.closest('.card-row'); return row ? /拖拽区|边缘拖拽/.test(row.textContent) : false; })()`);
+      const closed = await js(`(async () => window.toolbox.menuDetachClose())()`);
+      r.mergeOk = !!(closed && closed.ok);
+      await new Promise((res) => setTimeout(res, 400));
+      r.mainRestored = await js(`!document.body.classList.contains('menu-detached') && getComputedStyle(document.querySelector('#sidebar')).display !== 'none'`);
     } catch (e) { r.error = e.message || String(e); }
     finally {
-      try { mainWin.setBounds(origBounds); } catch (e) { /* 忽略 */ }
+      try { if (menuWin && !menuWin.isDestroyed()) menuWin.close(); } catch (e) { /* 已关 */ }
+      try { saveConfig({ ...getConfig(), menuWindowBounds: snapBounds, menuDetached: snapDetached }); } catch (e) { /* 忽略 */ }
       try { await js(`gotoScreen('home');`); } catch (e) { /* 忽略 */ }
     }
-    return r;
-  })();
-  // 2026-11-28-14（-22 批）：长按空白处拖动窗口——空白处长按 350ms
-  // 后移动鼠标，窗口位置真实变化；短按不移动；按钮上长按不拖窗口。
-  // 沙盒无窗口管理器，setPosition 可能不生效：主进程侧包一层
-  // mainWin.setPosition 计数，IPC 调通即算通过；位置不变时记 skipped
-  //（环境原因），不记 false，真机验。
-  nativeCheck.longPressDrag20261128 = await (async () => {
-    const r = {};
-    const origPos = mainWin.getPosition();
-    const origSetPosition = mainWin.setPosition.bind(mainWin);
-    const moveCalls = [];
-    mainWin.setPosition = (x, y) => { moveCalls.push([x, y]); return origSetPosition(x, y); };
-    try {
-      const rendererSrc = fs.readFileSync(path.join(__dirname, 'renderer', 'renderer.js'), 'utf8');
-      r.threshold350 = /const LONG_PRESS_DRAG_MS = 350/.test(rendererSrc);
-      r.blankTargetFn = /function isBlankDragTarget/.test(rendererSrc);
-      r.suppressClick = /suppressNextClick/.test(rendererSrc);
-      // 长按空白处（内容区背景）→ 350ms 后移动 → 松开。
-      await js(`gotoScreen('home');`);
-      await new Promise((res) => setTimeout(res, 400));
-      await js(`(async () => {
-        const c = document.querySelector('.content');
-        const rc = c.getBoundingClientRect();
-        const x = Math.min(rc.left + 60, rc.right - 60), y = rc.top + 120;
-        const opts = (xx, yy) => ({ bubbles: true, cancelable: true, clientX: xx, clientY: yy, pointerId: 2, button: 0, isPrimary: true });
-        c.dispatchEvent(new PointerEvent('pointerdown', opts(x, y)));
-        await new Promise((res) => setTimeout(res, 450));
-        window.dispatchEvent(new PointerEvent('pointermove', opts(x + 60, y + 40)));
-        await new Promise((res) => setTimeout(res, 200));
-        window.dispatchEvent(new PointerEvent('pointermove', opts(x + 80, y + 50)));
-        await new Promise((res) => setTimeout(res, 200));
-        window.dispatchEvent(new PointerEvent('pointerup', opts(x + 80, y + 50)));
-        return true;
-      })()`);
-      await new Promise((res) => setTimeout(res, 400));
-      r.longPressCallsWindowMove = moveCalls.length > 0;
-      r.longPressCallCount = moveCalls.length;
-      r.longPressLastDelta = moveCalls.length ? [moveCalls[moveCalls.length - 1][0] - origPos[0], moveCalls[moveCalls.length - 1][1] - origPos[1]] : null;
-      const after = mainWin.getPosition();
-      if (after[0] !== origPos[0] || after[1] !== origPos[1]) r.positionChanged = true;
-      else {
-        markSkipped('longPressDrag20261128.positionChanged', '沙盒 Xvfb 无窗口管理器，setPosition 不移动窗口（IPC 已调通，真机验）');
-        r.positionChanged = 'skipped';
-      }
-      // 短按不移动：按下 100ms 内松开，不应调 windowMoveTo。
-      moveCalls.length = 0;
-      await js(`(async () => {
-        const c = document.querySelector('.content');
-        const rc = c.getBoundingClientRect();
-        const x = Math.min(rc.left + 60, rc.right - 60), y = rc.top + 120;
-        const opts = (xx, yy) => ({ bubbles: true, cancelable: true, clientX: xx, clientY: yy, pointerId: 3, button: 0, isPrimary: true });
-        c.dispatchEvent(new PointerEvent('pointerdown', opts(x, y)));
-        await new Promise((res) => setTimeout(res, 100));
-        window.dispatchEvent(new PointerEvent('pointermove', opts(x + 60, y + 40)));
-        window.dispatchEvent(new PointerEvent('pointerup', opts(x + 60, y + 40)));
-        await new Promise((res) => setTimeout(res, 500));
-        return true;
-      })()`);
-      r.shortPressNoMove = moveCalls.length === 0;
-      // 按钮上长按不拖窗口。
-      moveCalls.length = 0;
-      await js(`(async () => {
-        const b = document.querySelector('#screen-home .btn.primary') || document.querySelector('.menu-item');
-        const rc = b.getBoundingClientRect();
-        const x = rc.left + rc.width / 2, y = rc.top + rc.height / 2;
-        const opts = (xx, yy) => ({ bubbles: true, cancelable: true, clientX: xx, clientY: yy, pointerId: 4, button: 0, isPrimary: true });
-        b.dispatchEvent(new PointerEvent('pointerdown', opts(x, y)));
-        await new Promise((res) => setTimeout(res, 450));
-        window.dispatchEvent(new PointerEvent('pointermove', opts(x + 60, y + 40)));
-        window.dispatchEvent(new PointerEvent('pointerup', opts(x + 60, y + 40)));
-        await new Promise((res) => setTimeout(res, 500));
-        return true;
-      })()`);
-      r.buttonLongPressNoMove = moveCalls.length === 0;
-      // 拖完立刻点菜单：这次 click 应被吞掉，不切屏（防误触）。
-      moveCalls.length = 0;
-      await js(`(async () => {
-        const c = document.querySelector('.content');
-        const rc = c.getBoundingClientRect();
-        const x = Math.min(rc.left + 60, rc.right - 60), y = rc.top + 120;
-        const opts = (xx, yy) => ({ bubbles: true, cancelable: true, clientX: xx, clientY: yy, pointerId: 7, button: 0, isPrimary: true });
-        c.dispatchEvent(new PointerEvent('pointerdown', opts(x, y)));
-        await new Promise((res) => setTimeout(res, 450));
-        window.dispatchEvent(new PointerEvent('pointermove', opts(x + 60, y + 40)));
-        await new Promise((res) => setTimeout(res, 200));
-        window.dispatchEvent(new PointerEvent('pointerup', opts(x + 60, y + 40)));
-        return true;
-      })()`);
-      await js(`(function () { const b = document.querySelector('.menu-item[data-menu="apps"]'); if (b) b.click(); return true; })()`);
-      await new Promise((res) => setTimeout(res, 400));
-      r.clickSwallowedRightAfterDrag = await js(`document.querySelector('.screen.active')?.id !== 'screen-apps'`);
-      // 600ms 后再点：500ms 过期了，应正常切屏（不设过期的旧实现
-      // 会把这次点击也吞掉，contentPanel 组里复位按钮点不动就是它）。
-      await new Promise((res) => setTimeout(res, 600));
-      await js(`(function () { const b = document.querySelector('.menu-item[data-menu="apps"]'); if (b) b.click(); return true; })()`);
-      await new Promise((res) => setTimeout(res, 400));
-      r.clickWorksAfterDragExpiry = await js(`document.querySelector('.screen.active')?.id === 'screen-apps'`);
-    } catch (e) { r.error = e.message || String(e); }
-    finally {
-      try { mainWin.setPosition = origSetPosition; } catch (e) { /* 忽略 */ }
-      try { mainWin.setPosition(origPos[0], origPos[1]); } catch (e) { /* 忽略 */ }
-    }
-    return r;
-  })();
-  // 2026-11-28-14（-22 批）：内容面板可拖动/可调整——抓手拖动浮动且
-  // 不盖侧栏、右边缘改尺寸、双击复位、“恢复默认布局”一并复位。
-  nativeCheck.contentPanel20261128 = await (async () => {
-    const r = {};
-    try {
-      await js(`gotoScreen('home'); applySidebarWidth(240); resetContentPanel();`);
-      await new Promise((res) => setTimeout(res, 400));
-      r.dockedInitially = await js(`!document.querySelector('.content').classList.contains('floating')`);
-      // 抓手在内容面板左缘垂直居中。
-      const grip = await js(`(function () { const g = document.querySelector('#content-drag'); const c = document.querySelector('.content'); if (!g || !c) return null; const gr = g.getBoundingClientRect(); const cr = c.getBoundingClientRect(); return { gripLeft: Math.round(gr.left), contentLeft: Math.round(cr.left), gripTop: Math.round(gr.top + gr.height / 2), contentMid: Math.round(cr.top + cr.height / 2) }; })()`);
-      r.gripAtLeftEdge = !!grip && Math.abs(grip.gripLeft - grip.contentLeft) <= 2;
-      r.gripVerticallyCentered = !!grip && Math.abs(grip.gripTop - grip.contentMid) <= 4;
-      // 拖抓手：面板浮动、左缘不盖侧栏（≥ 侧栏右缘+4，容差 2px）。
-      await js(`(async () => {
-        const g = document.querySelector('#content-drag');
-        const rc = g.getBoundingClientRect();
-        const cx = rc.left + rc.width / 2, cy = rc.top + rc.height / 2;
-        const opts = (x, y) => ({ bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId: 5, button: 0, isPrimary: true });
-        g.dispatchEvent(new PointerEvent('pointerdown', opts(cx, cy)));
-        await new Promise((res) => setTimeout(res, 100));
-        window.dispatchEvent(new PointerEvent('pointermove', opts(cx + 120, cy + 40)));
-        await new Promise((res) => setTimeout(res, 200));
-        window.dispatchEvent(new PointerEvent('pointerup', opts(cx + 120, cy + 40)));
-        return true;
-      })()`);
-      await new Promise((res) => setTimeout(res, 400));
-      const floated = await js(`(function () { const c = document.querySelector('.content'); const sb = document.querySelector('#sidebar'); if (!c || !sb) return null; const cr = c.getBoundingClientRect(); const sr = sb.getBoundingClientRect(); return { floating: c.classList.contains('floating'), left: Math.round(cr.left), sidebarRight: Math.round(sr.right), top: Math.round(cr.top), width: Math.round(cr.width), height: Math.round(cr.height) }; })()`);
-      r.floatsOnGripDrag = !!(floated && floated.floating);
-      r.floatDoesNotCoverSidebar = !!(floated && floated.left >= floated.sidebarRight + 2);
-      r.floatMeasure = floated;
-      // 右边缘改宽度：向左拖 80px 收窄（向右可能顶到 shell 右缘夹取，
-      // 收窄一定生效；改尺寸本身走同一条 resize 路径）。
-      const beforeW = floated ? floated.width : 0;
-      await js(`(async () => {
-        const h = document.querySelector('#content-resize-e');
-        const rc = h.getBoundingClientRect();
-        const cx = rc.left + rc.width / 2, cy = rc.top + rc.height / 2;
-        const opts = (x, y) => ({ bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId: 6, button: 0, isPrimary: true });
-        h.dispatchEvent(new PointerEvent('pointerdown', opts(cx, cy)));
-        await new Promise((res) => setTimeout(res, 100));
-        window.dispatchEvent(new PointerEvent('pointermove', opts(cx - 80, cy)));
-        await new Promise((res) => setTimeout(res, 200));
-        window.dispatchEvent(new PointerEvent('pointerup', opts(cx - 80, cy)));
-        return true;
-      })()`);
-      await new Promise((res) => setTimeout(res, 300));
-      const afterW = await js(`Math.round(document.querySelector('.content').getBoundingClientRect().width)`);
-      r.resizeEastChangesWidth = afterW <= beforeW - 60;
-      r.resizeMeasure = { before: beforeW, after: afterW };
-      // 双击抓手复位。
-      await js(`(function () { const g = document.querySelector('#content-drag'); g.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true })); return true; })()`);
-      await new Promise((res) => setTimeout(res, 300));
-      r.dblclickResets = await js(`!document.querySelector('.content').classList.contains('floating')`);
-      // “恢复默认布局”一并复位内容面板。50ms 内就应复位（处理器同步
-      // 跑 resetContentPanel）；400ms 再读一次，确认没有又被浮起。
-      await js(`applyContentPanel({ x: 300, y: 50, width: 600, height: 400 });`);
-      await new Promise((res) => setTimeout(res, 300));
-      r.floatsAgain = await js(`document.querySelector('.content').classList.contains('floating')`);
-      r.resetVarBefore = await js(`contentPanel ? contentPanel.x : null`);
-      await js(`document.querySelector('#setting-layout-reset').click();`);
-      await new Promise((res) => setTimeout(res, 50));
-      r.resetWorksBy50 = await js(`!document.querySelector('.content').classList.contains('floating')`);
-      r.resetVarAfter50 = await js(`contentPanel`);
-      r.resetInlineLeftAfter50 = await js(`document.querySelector('.content').style.left`);
-      await new Promise((res) => setTimeout(res, 350));
-      r.layoutResetResetsPanel = await js(`!document.querySelector('.content').classList.contains('floating')`);
-      r.resetVarAfter400 = await js(`contentPanel`);
-    } catch (e) { r.error = e.message || String(e); }
-    finally { try { await js(`resetContentPanel(); applySidebarWidth(240);`); } catch (e) { /* 忽略 */ } }
     return r;
   })();
   // 2026-11-28-12（-20 批，方案 A）：设计令牌统一——技能 token 名已定义、
@@ -17224,6 +16620,8 @@ async function runSelfTest() {
   nativeCheck.screenWidths20261128 = await (async () => {
     const r = {};
     const origBounds = mainWin.getBounds();
+    const snapDetached = !!getConfig().menuDetached;
+    const snapMenuBounds = getConfig().menuWindowBounds;
     try {
       mainWin.setBounds({ ...origBounds, width: 1400, height: 900 });
       await new Promise((res) => setTimeout(res, 400));
@@ -17258,8 +16656,24 @@ async function runSelfTest() {
       const mBrowser = await measure('browser');
       r.mBrowser = mBrowser;
       r.browserDashFull = !!mBrowser && mBrowser.maxW === 'none' && mBrowser.width > 960;
+      // 分离时表单屏仍全幅：分离 → 设置屏，max-width 必须是 none。
+      saveConfig({ ...getConfig(), menuWindowBounds: undefined, menuDetached: false });
+      try { if (menuWin && !menuWin.isDestroyed()) menuWin.close(); } catch (e) { /* 已关 */ }
+      await new Promise((res) => setTimeout(res, 300));
+      const open = await js(`(async () => window.toolbox.menuDetachOpen())()`);
+      r.detachOk = !!(open && open.ok && open.detached);
+      await new Promise((res) => setTimeout(res, 500));
+      const mDetached = await measure('settings');
+      r.mDetachedSettings = mDetached;
+      r.detachedFormStillFull = !!mDetached && mDetached.maxW === 'none' && mDetached.width > 900;
+      const closed = await js(`(async () => window.toolbox.menuDetachClose())()`);
+      r.mergeOk = !!(closed && closed.ok);
+      await new Promise((res) => setTimeout(res, 400));
+      r.mainRestored = await js(`!document.body.classList.contains('menu-detached') && getComputedStyle(document.querySelector('#sidebar')).display !== 'none'`);
     } catch (e) { r.error = e.message || String(e); }
     finally {
+      try { if (menuWin && !menuWin.isDestroyed()) menuWin.close(); } catch (e) { /* 已关 */ }
+      try { saveConfig({ ...getConfig(), menuWindowBounds: snapMenuBounds, menuDetached: snapDetached }); } catch (e) { /* 忽略 */ }
       try { mainWin.setBounds(origBounds); } catch (e) { /* 忽略 */ }
       try { await js(`gotoScreen('home');`); } catch (e) { /* 忽略 */ }
     }
@@ -17850,16 +17264,8 @@ if (!gotLock) {
     // 已断但状态还写着已连接的，这里清标志并把浏览器分区代理复
     // 位回直连；隧道真活着时 verifyLive 不动任何配置。
     void pioneerVerifyLive();
-    // 2026-11-28-14（-22 批）：菜单分离已取消——旧配置里残留的
-    // menuDetached / menuWindowBounds / menuWindowPinned 不再恢复、
-    // 不再写入，启动时静默清掉，不再开菜单窗口。
-    try {
-      const c = getConfig();
-      if (c.menuDetached === true || c.menuWindowBounds || c.menuWindowPinned !== undefined) {
-        delete c.menuDetached; delete c.menuWindowBounds; delete c.menuWindowPinned;
-        saveConfig(c);
-      }
-    } catch (e) { /* 清不掉不拦启动 */ }
+    // 启动时恢复上次分离的菜单窗口（见 menu-detach）。
+    void restoreMenuWindow();
     // 2026-11-26-3：锁屏/唤醒监听——只记日志与最近状态（设置页
     // 显示），resume 后不做多余动作；子进程异常退出只记日志。
     try {
