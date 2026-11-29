@@ -92,8 +92,8 @@ const zlib = require('zlib'); // 2026-11-28-5：手机远程托盘图标 PNG 编
  * 当天每次修改后 +1（即每天第一次发版是 -1，如 2026-11-28-1），不要
  * 手改版本号，用 node scripts/publish.js 发版（它按此规则算新版本，
  * 日期取当天台北时间，跨天从 1 开始），见 AGENTS.md 第 3 节。 */
-const VERSION = '2026.11.29-1'; // 内部 semver
-const DISPLAY_VERSION = '2026-11-29-1'; // 界面与 Release tag 用的版本号
+const VERSION = '2026.11.29-4'; // 内部 semver
+const DISPLAY_VERSION = '2026-11-29-4'; // 界面与 Release tag 用的版本号
 
 // --print-version：只打印版本号就退出（热更新自测用：替换代码
 // 文件后起一个新进程，看它读到的是不是新版本；放文件顶部，
@@ -310,7 +310,7 @@ function loadConfig() {
     notificationsEnabled: true, // 系统通知总开关，默认开
     preventSleep: false, // 防止电脑休眠，默认关；下载/更新期间自动阻止
     alwaysOnTop: false, // 窗口置顶
-    windowTransparent: true, // 窗口透明，默认开；关掉要重启生效
+    windowTransparent: false, // 窗口透明，默认关；打开要重启生效
     closeToTray: true, // 点关闭按钮默认最小化到托盘（关掉则直接退出）
     autoStart: false, // 开机自启
     windowBounds: null, // 上次窗口大小位置 {x,y,width,height}
@@ -537,6 +537,11 @@ function setTaskbarProgress(p) {
     if (mainWin && !mainWin.isDestroyed()) mainWin.setProgressBar(p);
   } catch (e) { /* 不支持的系统上静默跳过 */ }
 }
+/* 2026-11-29-2：面板开合收放窗口的状态——关面板时记下打开时的尺寸，
+ * 供开面板时恢复；panelClosed 时不保存窗口位置（免得把收起的菜单宽
+ * 写进 windowBounds，下次启动按 900 宽钳回去也丢了原尺寸）。 */
+let panelSavedBounds = null;
+let panelClosed = false;
 /* 记住窗口大小位置：校验落在当前显示器范围内才用，超出则默认大小居中。 */
 function validWindowBounds(b) {
   if (!b || typeof b !== 'object') return null;
@@ -558,6 +563,7 @@ function validWindowBounds(b) {
 let saveBoundsTimer = null;
 function saveWindowBounds() {
   try {
+    if (panelClosed) return; // 面板收起时不保存菜单宽
     if (!mainWin || mainWin.isDestroyed()) return;
     const b = mainWin.getBounds();
     if (!b || !Number.isFinite(b.width) || b.width < 100) return;
@@ -4056,14 +4062,14 @@ function createTray() {
 function createWindow() {
   const cfg = getConfig();
   const bounds = validWindowBounds(cfg.windowBounds);
-  const transparent = cfg.windowTransparent !== false;
+  const transparent = cfg.windowTransparent === true;
   const opts = {
     width: bounds ? bounds.width : 1180,
     height: bounds ? bounds.height : 780,
     minWidth: 900,
     minHeight: 600,
     title: '桌面工具箱',
-    frame: false, // 2026-11-26-3：无边框 + 自定义标题栏（顶栏可拖拽）
+    frame: true, // 2026-11-29-2：标准标题栏和边框（原生最小化/最大化/关闭，拖标题栏移动、拖四边四角缩放）
     // 2026-11-28-10：第 3 项：显式声明可调大小——边缘拖拽调大小依赖
     // 它（缺省也是 true，这里写明，免得以后有人顺手关掉）。
     resizable: true,
@@ -4091,8 +4097,6 @@ function createWindow() {
   mainWin.on('closed', () => { mainWin = null; });
   mainWin.on('resize', saveWindowBoundsDebounced);
   mainWin.on('move', saveWindowBoundsDebounced);
-  mainWin.on('maximize', () => sendToRenderer('window-state', { maximized: true }));
-  mainWin.on('unmaximize', () => sendToRenderer('window-state', { maximized: false }));
   mainWin.on('close', (e) => {
     saveWindowBounds();
     // 点关闭按钮默认最小化到托盘（托盘建不出来时按正常关闭走）；
@@ -5080,8 +5084,8 @@ window.addEventListener('keydown', async function (e) { if (e.key === 'Escape') 
 </script>
 </body></html>`;
 }
-/* 浮窗 HTML：无边框置顶，原文/译文分段，复制/重翻/关闭；
- * 标题栏可拖（-webkit-app-region: drag），按钮 no-drag；
+/* 浮窗 HTML：标准标题栏置顶（2026-11-29-2：frame 改 true，标题栏
+ * 不再是拖拽区），原文/译文分段，复制/重翻/关闭；
  * 跟随系统深浅色（prefers-color-scheme）。 */
 function screenTranslateResultHtml() {
   return `<!DOCTYPE html><html><head><meta charset="utf-8"><style>
@@ -5089,10 +5093,10 @@ function screenTranslateResultHtml() {
 html, body { width: 100%; height: 100%; overflow: hidden; }
 body { font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; background: #f8fafc; color: #18181b; font-size: 14px; line-height: 20px; }
 .win { display: flex; flex-direction: column; height: 100%; }
-.head { -webkit-app-region: drag; display: flex; align-items: center; gap: 8px; padding: 8px 8px 8px 16px; border-bottom: 1px solid rgba(0,0,0,0.08); }
+.head { display: flex; align-items: center; gap: 8px; padding: 8px 8px 8px 16px; border-bottom: 1px solid rgba(0,0,0,0.08); }
 .title { font-size: 14px; font-weight: 600; }
 .agent { font-size: 12px; color: #71717a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
-.icon-btn { -webkit-app-region: no-drag; width: 28px; height: 28px; border: 1px solid rgba(0,0,0,0.08); border-radius: 8px; background: transparent; color: #52525b; cursor: pointer; display: flex; align-items: center; justify-content: center; }
+.icon-btn { width: 28px; height: 28px; border: 1px solid rgba(0,0,0,0.08); border-radius: 8px; background: transparent; color: #52525b; cursor: pointer; display: flex; align-items: center; justify-content: center; }
 .icon-btn:hover { background: rgba(0,0,0,0.05); }
 .icon-btn:focus-visible { outline: 2px solid #3b82f6; outline-offset: 1px; }
 .body { flex: 1; overflow-y: auto; padding: 12px 16px; }
@@ -5232,7 +5236,7 @@ function openScreenTranslateResultWin(rect) {
   const pos = screenTranslateResultPos(display.workArea, rect || { x: display.workArea.x, y: display.workArea.y, width: 0, height: 0 }, width, height);
   const win = new BrowserWindow({
     x: pos.x, y: pos.y, width, height,
-    frame: false, alwaysOnTop: true, skipTaskbar: true, resizable: true,
+    frame: true, alwaysOnTop: true, skipTaskbar: true, resizable: true,
     minimizable: false, maximizable: false, fullscreenable: false,
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false },
   });
@@ -11099,16 +11103,35 @@ function registerIpc() {
     return { ...next, githubToken: undefined };
   });
 
-  /* ---- 窗口与系统（2026-11-26-3）：自定义标题栏按钮与窗口状态 ---- */
-  ipcMain.handle('window-minimize', () => { try { if (mainWin && !mainWin.isDestroyed()) mainWin.minimize(); } catch (e) { /* 跳过 */ } return { ok: true }; });
-  ipcMain.handle('window-maximize', () => {
+  /* ---- 窗口与系统：面板开合收放窗口（2026-11-29-2） ----
+   * 只做这一件事：关面板时把窗口收回到只剩菜单宽（先调小最小尺寸，
+   * 否则 minWidth 900 会挡住收不回去），开面板时恢复打开时的尺寸与
+   * 最小尺寸；最大化时只记状态、不改尺寸。 */
+  ipcMain.handle('window-set-panel-bounds', (_e, opts) => {
     try {
-      if (!mainWin || mainWin.isDestroyed()) return { ok: false, maximized: false };
-      if (mainWin.isMaximized()) mainWin.unmaximize(); else mainWin.maximize();
-      return { ok: true, maximized: mainWin.isMaximized() };
+      if (!mainWin || mainWin.isDestroyed()) return { ok: false, error: '主窗口不存在' };
+      const o = opts || {};
+      if (o.open === false) {
+        if (!mainWin.isMaximized()) {
+          panelSavedBounds = mainWin.getBounds();
+          const menuW = Math.max(84, Math.min(480, Math.round(Number(o.menuWidth) || 240)));
+          const b = mainWin.getBounds();
+          panelClosed = true;
+          mainWin.setMinimumSize(menuW, 200);
+          mainWin.setBounds({ x: b.x, y: b.y, width: menuW, height: b.height });
+        } else { panelClosed = true; }
+        return { ok: true, closed: true };
+      }
+      panelClosed = false;
+      try { if (mainWin.isMaximized()) mainWin.unmaximize(); } catch (e) { /* 跳过 */ }
+      mainWin.setMinimumSize(900, 600);
+      const target = panelSavedBounds || { width: 1180, height: 780 };
+      const b = mainWin.getBounds();
+      mainWin.setBounds({ x: b.x, y: b.y, width: Math.max(900, target.width), height: Math.max(600, target.height) });
+      panelSavedBounds = null;
+      return { ok: true, closed: false };
     } catch (e) { return { ok: false, error: e.message || String(e) }; }
   });
-  ipcMain.handle('window-close', () => { try { if (mainWin && !mainWin.isDestroyed()) mainWin.close(); } catch (e) { /* 跳过 */ } return { ok: true }; });
   /* 2026-11-28-7：菜单分离为独立窗口（见 openMenuWindow）。
    * menu-navigate 由菜单窗口发来，主进程转发给主窗口切页；
    * menu-pin-toggle 切菜单窗口的置顶状态。 */
@@ -13051,16 +13074,12 @@ async function runSelfTest() {
   // 窗口与系统（2026-11-26-3）：标题栏、托盘、设置开关、通知/防休眠、崩溃重载
   mainWin.webContents.send('test-goto', 'settings');
   await new Promise((r) => setTimeout(r, 600));
-  // 2026-11-26-6 B4：顶部黑条已去掉，窗口按钮改成悬浮的
-  // #win-min/#win-max/#win-close；前端未落地时该项跳过不计失败。
+  // 2026-11-29-2：标准标题栏——自定义三键已删（原生标题栏接管），
+  // 关于行版本号由渲染层按当前版本动态写，不再是写死的旧版本。
   nativeCheck.titlebar = await js(`(() => {
-    const min = document.querySelector('#win-min');
-    const max = document.querySelector('#win-max');
-    const close = document.querySelector('#win-close');
-    if (!min && !max && !close) return { skipped: true, reason: '悬浮窗口按钮未落地' };
     return {
-      min: !!min, max: !!max, close: !!close,
-      version: document.querySelector('#titlebar-version')?.textContent || document.querySelector('#app-version')?.textContent || '',
+      customButtonsGone: !document.querySelector('#win-controls') && !document.querySelector('#win-min') && !document.querySelector('#win-max') && !document.querySelector('#win-close'),
+      version: document.querySelector('#about-line')?.textContent || '',
     };
   })()`);
   nativeCheck.tray = { created: !!globalThis.__trayCreated, error: globalThis.__trayError || '' };
@@ -14101,9 +14120,23 @@ async function runSelfTest() {
     } catch (e) { r.error = e.message || String(e); }
     return r;
   })();
-  // 2026-11-28-12：第 8 项——右侧顶栏可拖动（计算样式或样式表规则任一
-  // 为准；按钮等交互元素必须是 no-drag）。
-  nativeCheck.dragRegion20261128 = await js(`(() => { const heads = [...document.querySelectorAll('.screen-head')]; const ruleDrag = [...document.styleSheets].some((s) => { try { return [...s.cssRules].some((x) => x.cssText && x.cssText.includes('.screen-head') && x.cssText.includes('-webkit-app-region: drag')); } catch (e) { return false; } }); const headDrag = heads.length > 0 && heads.every((h) => { const cs = getComputedStyle(h).webkitAppRegion; return cs === 'drag' || ruleDrag; }); const btn = document.querySelector('#screen-browser > .screen-head [data-nav="back"]'); const btnCs = btn ? getComputedStyle(btn).webkitAppRegion : ''; const btnRule = [...document.styleSheets].some((s) => { try { return [...s.cssRules].some((x) => x.cssText && x.cssText.includes('.screen-head') && x.cssText.includes('no-drag')); } catch (e) { return false; } }); const tabsEl = document.querySelector('.tabs'); const tabsCs = tabsEl ? getComputedStyle(tabsEl).webkitAppRegion : ''; const tabsRule = [...document.styleSheets].some((s) => { try { return [...s.cssRules].some((x) => x.cssText && /^\.tabs\s*\{/.test(x.cssText) && x.cssText.includes('-webkit-app-region: drag')); } catch (e) { return false; } }); return { headDrag, backBtnNoDrag: btnCs === 'no-drag' || btnRule, headsCount: heads.length, tabsDrag: tabsCs === 'drag' || tabsRule }; })()`);
+  // 2026-11-29-2：标准标题栏——.screen-head/.tabs/.sidebar-head/
+  // .chrome-tabs/.chrome-toolbar 不再是拖拽区；样式表里也不留
+  // -webkit-app-region: drag 规则；吸顶保留（sticky，top 0）。
+  nativeCheck.dragRegion20261128 = await js(`(() => {
+    const heads = [...document.querySelectorAll('.screen-head')];
+    const anyDragRule = [...document.styleSheets].some((s) => { try { return [...s.cssRules].some((x) => x.cssText && x.cssText.includes('-webkit-app-region: drag')); } catch (e) { return false; } });
+    const head = heads[0];
+    const headCs = head ? getComputedStyle(head) : null;
+    const tabsEl = document.querySelector('.tabs');
+    return {
+      noHeadDrag: heads.length > 0 && heads.every((h) => (getComputedStyle(h).webkitAppRegion || '') !== 'drag'),
+      noTabsDrag: !tabsEl || (getComputedStyle(tabsEl).webkitAppRegion || '') !== 'drag',
+      noDragRules: !anyDragRule,
+      headSticky: !!headCs && headCs.position === 'sticky' && headCs.top === '0px',
+      headsCount: heads.length,
+    };
+  })()`);
   // 2026-11-28-12：第 10 项——版本号规则：日期=当天、末尾每日重置为 0、
   // 当天每次修改后 +1。断言按当天台北日期动态算，不写死日期。
   nativeCheck.publishVersion20261128 = await (async () => {
@@ -14755,7 +14788,9 @@ async function runSelfTest() {
       r.formMaxWidth480 = /\.form\s*\{[^}]*max-width:\s*480px/.test(css);
       r.shortField120 = /id="reg-code"[^>]*width:120px/.test(html);
       // 3) 间距 8pt：可疑值已清（150px 右内边距、6/10/14px padding/gap）
-      r.screenHeadPadding148 = /padding:\s*8px 148px 12px 0/.test(css);
+      // 2026-11-29-2：标准标题栏后页头不再给悬浮三键留 148px，
+      // padding 回正常值 8px 0 12px。
+      r.screenHeadPaddingNormal = /\.screen-head\s*\{[^}]*padding:\s*8px 0 12px/.test(css) && !/padding:\s*8px 148px 12px 0/.test(css);
       r.noBadSpacing = !/padding:\s*6px 8px/.test(css) && !/padding:\s*10px 12px/.test(css)
         && !/padding:\s*8px 10px/.test(css) && !/margin:\s*10px 0 0/.test(css)
         && !/gap:\s*6px/.test(css) && !/padding:\s*14px/.test(css);
@@ -14769,7 +14804,8 @@ async function runSelfTest() {
       // 6) 图标：15 个菜单瓦片全是 SVG（2026-11-28-6 新增“屏幕翻译”），窗口按钮与返回按钮全是 SVG
       r.menuTilesSvg15 = (await js(`[...document.querySelectorAll('.menu-tile svg')].length`)) === 15;
       r.menuTilesNoGlyph = await js(`[...document.querySelectorAll('.menu-tile')].every((t) => t.querySelector('svg') && !/[✦◐▣⚡✉▢◍⬇▦▤▶◉◎]/.test(t.textContent))`);
-      r.winBtnsSvg = await js(`[...document.querySelectorAll('.win-btn svg')].length === 3`);
+      // 2026-11-29-2：自定义三键已删（原生标题栏接管），一个 .win-btn 也不留。
+      r.noCustomWinBtns = await js(`document.querySelectorAll('.win-btn').length === 0`);
       r.backBtnsSvg = await js(`[...document.querySelectorAll('.back svg')].length === [...document.querySelectorAll('.back')].length && document.querySelectorAll('.back').length > 0`);
       // 7) 深色下文字可读：切 dark 主题读变量（读完恢复原主题）
       const dark = await js(`(() => { const prev = document.body.getAttribute('data-theme'); document.body.setAttribute('data-theme', 'dark'); const cs = getComputedStyle(document.body); const v = (n) => (cs.getPropertyValue(n) || '').trim(); const out = { canvasFrom: v('--canvas-from'), text: v('--text') }; if (prev === null) document.body.removeAttribute('data-theme'); else document.body.setAttribute('data-theme', prev); return out; })()`);
@@ -15659,18 +15695,19 @@ async function runSelfTest() {
     return r;
   })();
   // 2026-11-28-9，第 8 项：菜单窗口只留原生标题栏一套窗口控制——
-  // 菜单窗口模式里应用内三键与侧栏头藏掉，合并/置顶可见；主窗口三键不受影响。
+  // 2026-11-29-2：自定义三键已删，菜单窗口模式里只断言侧栏头藏掉、
+  // 合并/置顶可见，且主窗口也没有自定义三键残留。
   nativeCheck.menuWindowSingleControl20261128 = await (async () => {
     const r = {};
     try {
       await js(`document.documentElement.classList.add('menu-window'); document.body.classList.add('menu-window');`);
       await new Promise((res) => setTimeout(res, 300));
-      r.menuHidesWinControls = await js(`getComputedStyle(document.querySelector('#win-controls')).display === 'none'`);
+      r.noCustomWinControls = await js(`!document.querySelector('#win-controls')`);
       r.menuHidesSidebarHead = await js(`getComputedStyle(document.querySelector('#sidebar-head')).display === 'none'`);
       r.menuShowsMergePin = await js(`getComputedStyle(document.querySelector('#menu-merge-back')).display !== 'none' && getComputedStyle(document.querySelector('#menu-pin')).display !== 'none'`);
       await js(`document.documentElement.classList.remove('menu-window'); document.body.classList.remove('menu-window');`);
       await new Promise((res) => setTimeout(res, 300));
-      r.mainKeepsWinControls = await js(`getComputedStyle(document.querySelector('#win-controls')).display !== 'none'`);
+      r.mainHasNoCustomWinControls = await js(`!document.querySelector('#win-controls')`);
       const mainSrc = fs.readFileSync(path.join(__dirname, 'main.js'), 'utf8');
       r.titleSetAfterLoad = /menuWin\.webContents\.once\('did-finish-load'/.test(mainSrc) && /setTitle\('工具箱菜单'\)/.test(mainSrc);
     } catch (e) { r.error = e.message || String(e); }
@@ -16140,63 +16177,6 @@ async function runSelfTest() {
     try { await js(`setSniffEnabled(${!!sniffPrev});`); } catch (e) { /* 忽略 */ }
     return r;
   })();
-  // 2026-11-28-10：第 5 项：主窗口三键——合成点击 + 窗口状态断言。
-  // 沙盒无窗口管理器：minimize/maximize 的状态变化可能不生效，先验
-  // IPC 直调；直调也不变状态时记 skipped（环境原因），不记 false。
-  nativeCheck.windowControls20261128 = await (async () => {
-    const r = {};
-    try {
-      r.buttonsExist = await js(`['#win-min', '#win-max', '#win-close'].every((s) => !!document.querySelector(s))`);
-      r.buttonsVisible = await js(`['#win-min', '#win-max', '#win-close'].every((s) => { const b = document.querySelector(s); if (!b) return false; const cs = getComputedStyle(b); return cs.display !== 'none' && cs.visibility !== 'hidden'; })`);
-      r.buttonsNotCovered = await js(`['#win-min', '#win-max', '#win-close'].every((s) => { const b = document.querySelector(s); if (!b) return false; const rc = b.getBoundingClientRect(); const el = document.elementFromPoint(rc.left + rc.width / 2, rc.top + rc.height / 2); return el === b || (el && b.contains(el)); })`);
-      r.notMenuWindow = await js(`!document.body.classList.contains('menu-window')`);
-      // 最小化：点按钮 → 轮询 isMinimized；不变就直调 IPC 再看。
-      const wasMinimized = mainWin.isMinimized();
-      await js(`document.querySelector('#win-min').click();`);
-      let minimized = false;
-      for (let i = 0; i < 10; i++) { await new Promise((res) => setTimeout(res, 300)); if (mainWin.isMinimized()) { minimized = true; break; } }
-      if (!minimized) {
-        await js(`(async () => window.toolbox.windowMinimize())()`);
-        for (let i = 0; i < 10; i++) { await new Promise((res) => setTimeout(res, 300)); if (mainWin.isMinimized()) { minimized = true; break; } }
-      }
-      if (minimized) { r.minClickMinimizes = true; try { mainWin.restore(); } catch (e) { /* 忽略 */ } }
-      else {
-        // 直调也不变状态：沙盒无窗口管理器，minimize 是空操作，记 skipped。
-        markSkipped('windowControls20261128.minClickMinimizes', '沙盒 Xvfb 无窗口管理器，minimize 状态不变（按钮与 IPC 均已调通，真机验）');
-        r.minClickMinimizes = 'skipped';
-      }
-      // 最大化：点按钮 → 轮询 isMaximized；不变同理记 skipped。
-      const wasMaximized = mainWin.isMaximized();
-      await js(`document.querySelector('#win-max').click();`);
-      let maximized = false;
-      for (let i = 0; i < 10; i++) { await new Promise((res) => setTimeout(res, 300)); if (mainWin.isMaximized()) { maximized = true; break; } }
-      if (!maximized) {
-        await js(`(async () => window.toolbox.windowMaximize())()`);
-        for (let i = 0; i < 10; i++) { await new Promise((res) => setTimeout(res, 300)); if (mainWin.isMaximized()) { maximized = true; break; } }
-      }
-      if (maximized) { r.maxClickMaximizes = true; try { mainWin.unmaximize(); } catch (e) { /* 忽略 */ } }
-      else {
-        markSkipped('windowControls20261128.maxClickMaximizes', '沙盒 Xvfb 无窗口管理器，maximize 状态不变（按钮与 IPC 均已调通，真机验）');
-        r.maxClickMaximizes = 'skipped';
-      }
-      if (wasMinimized) { try { mainWin.minimize(); } catch (e) { /* 忽略 */ } }
-      if (wasMaximized) { try { mainWin.maximize(); } catch (e) { /* 忽略 */ } }
-      // 关闭：只有托盘建出来时才点（closeToTray 拦截 → 隐藏）；托盘
-      // 为 null 时点关闭会真关窗口，沙盒里跳过点击探针，只验接线。
-      r.closeHandlerWired = await js(`typeof window.toolbox.windowClose === 'function'`);
-      if (tray) {
-        await js(`document.querySelector('#win-close').click();`);
-        let hidden = false;
-        for (let i = 0; i < 10; i++) { await new Promise((res) => setTimeout(res, 300)); if (!mainWin.isVisible()) { hidden = true; break; } }
-        r.closeClickHidesToTray = hidden === true;
-        try { mainWin.show(); } catch (e) { /* 忽略 */ }
-      } else {
-        markSkipped('windowControls20261128.closeClickHidesToTray', '沙盒托盘未建（tray 为 null），点关闭会真关窗口，跳过点击探针，只验接线；真机验');
-        r.closeClickHidesToTray = 'skipped';
-      }
-    } catch (e) { r.error = e.message || String(e); }
-    return r;
-  })();
   // 2026-11-28-11：第 1 项：嗅探系统代理模式崩溃后启动清理——启动时调
   // 一次 sniffProxyResetSystemSync()，与 Pioneer 的启动清理对齐。
   // 沙盒是 Linux（复位是 Windows-only 空操作），只能验接线与空操作
@@ -16418,10 +16398,10 @@ async function runSelfTest() {
     } catch (e) { r.error = e.message || String(e); }
     return r;
   })();
-  // 2026-11-28-11：照片第 2 项——分开后主窗口拖边缘调大小。沙盒 Xvfb
+  // 2026-11-29-2：标准标题栏后主窗口拖边缘调大小走系统行为。沙盒 Xvfb
   // 无窗口管理器，原生拖拽手势测不了；验渲染层条件：窗口选项
   // （resizable、transparent 对应的背景色）、四边 2px 处不命中拖拽区
-  // 或内容层。透明窗口是真机首要怀疑对象，设置页已给提示。
+  // 或内容层。默认不透明，背景色应为 #ffffff（真机验标题栏拖动/缩放）。
   nativeCheck.windowEdgeResize20261128 = await (async () => {
     const r = {};
     try {
@@ -16448,13 +16428,15 @@ async function runSelfTest() {
       })()`);
       r.edges = edges;
       r.noEdgeDragRegion = Array.isArray(edges) && edges.every((e) => e && e.region !== 'drag' && e.inHead !== 'yes');
-      r.transparentHintPresent = await js(`(function () { const c = document.querySelector('#cfg-transparent'); if (!c) return false; const row = c.closest('.card-row'); return row ? /边缘拖拽/.test(row.textContent) : false; })()`);
+      // 2026-11-29-2：原生标题栏后不再需要“边缘拖拽可能失效”提示，
+      // 设置页文案已删掉这句；透明默认值已改为关（源码断言见 nativeFrame 组）。
+      r.transparentHintRemoved = await js(`(function () { const c = document.querySelector('#cfg-transparent'); if (!c) return false; const row = c.closest('.card-row'); return row ? !/边缘拖拽/.test(row.textContent) : false; })()`);
     } catch (e) { r.error = e.message || String(e); }
     return r;
   })();
   // 2026-11-28-10：第 3 项：菜单分离布局——主窗口铺满、边缘不留拖拽
   // 区、菜单窗口首开位置贴主窗口右侧；原生边缘拖拽沙盒无窗口管理器
-  // 测不了，验渲染层条件（isResizable、setBounds、顶边 6px 空隙）。
+  // 测不了，验渲染层条件（isResizable、setBounds、吸顶头 top:0）。
   nativeCheck.menuDetachLayout20261128 = await (async () => {
     const r = {};
     const snapBounds = getConfig().menuWindowBounds;
@@ -16488,17 +16470,16 @@ async function runSelfTest() {
       r.contentRect = contentRect;
       const vacatedHit = await js(`(function () { const el = document.elementFromPoint(10, 100); if (!el) return ''; return el.closest('.content') ? 'content' : (el.id || el.className || el.tagName); })()`);
       r.vacatedAreaIsContent = vacatedHit === 'content';
-      // 顶边空隙：滚动到底后，顶边 2px 处不是吸顶的 screen-head
-      //（拖拽区），30px 处才是（吸顶头停在窗口顶边下 22px：内容区
-      // 16px 上内边距 + sticky top 6px）。
+      // 2026-11-29-2：吸顶头 top:0、position sticky、且无 app-region
+      // drag；顶边 2px 探针在无窗口管理器的沙盒里会落在吸顶头上，
+      // 不再断言它，只断言头贴顶边且不是拖拽区。
       await js(`gotoScreen('home');`);
       await new Promise((res) => setTimeout(res, 500));
       await js(`(function () { let s = document.querySelector('#selftest-tall-spacer'); if (!s) { s = document.createElement('div'); s.id = 'selftest-tall-spacer'; s.style.height = '2000px'; document.querySelector('#screen-home').appendChild(s); } })();`);
-      const topProbe = await js(`(function () { const c = document.querySelector('.content'); if (!c) return { scrollable: false }; c.scrollTop = c.scrollHeight; const top2 = document.elementFromPoint(500, 2); const top30 = document.elementFromPoint(500, 30); const inHead = (el) => !!(el && el.closest && el.closest('.screen-head')); const head = document.querySelector('#screen-home .screen-head'); const hr = head ? head.getBoundingClientRect() : null; const tag = (el) => !el ? 'null' : (el.tagName + '.' + (typeof el.className === 'string' ? el.className : '')); return { scrollable: (c.scrollHeight > c.clientHeight) ? 'yes' : 'no', top2InHead: inHead(top2) ? 'yes' : 'no', top30InHead: inHead(top30) ? 'yes' : 'no', el2: tag(top2), el30: tag(top30), headRect: hr ? { top: Math.round(hr.top), height: Math.round(hr.height) } : null, scrollTop: c.scrollTop }; })()`);
+      const topProbe = await js(`(function () { const c = document.querySelector('.content'); if (!c) return { scrollable: false }; c.scrollTop = c.scrollHeight; const top2 = document.elementFromPoint(500, 2); const top30 = document.elementFromPoint(500, 30); const inHead = (el) => !!(el && el.closest && el.closest('.screen-head')); const head = document.querySelector('#screen-home .screen-head'); const hr = head ? head.getBoundingClientRect() : null; const tag = (el) => !el ? 'null' : (el.tagName + '.' + (typeof el.className === 'string' ? el.className : '')); return { scrollable: (c.scrollHeight > c.clientHeight) ? 'yes' : 'no', top2InHead: inHead(top2) ? 'yes' : 'no', top30InHead: inHead(top30) ? 'yes' : 'no', el2: tag(top2), el30: tag(top30), headRect: hr ? { top: Math.round(hr.top), height: Math.round(hr.height) } : null, headSticky: head ? ((getComputedStyle(head).position === 'sticky' && getComputedStyle(head).top === '0px') ? 'yes' : 'no') : 'no', headRegion: head ? (getComputedStyle(head).webkitAppRegion || '') : '', scrollTop: c.scrollTop }; })()`);
       await js(`(function () { const s = document.querySelector('#selftest-tall-spacer'); if (s) s.remove(); const c = document.querySelector('.content'); if (c) c.scrollTop = 0; })();`);
-      r.topEdgeFree = !!topProbe && topProbe.scrollable === 'yes' ? topProbe.top2InHead === 'no' : 'skipped';
-      if (r.topEdgeFree === 'skipped') markSkipped('menuDetachLayout20261128.topEdgeFree', '注入占位后首页仍滚不动、吸顶头没贴到顶边，顶边探针无意义；真机长页面验');
-      r.topDragStillWorks = !!topProbe && topProbe.top30InHead === 'yes';
+      r.topHeadSticky = !!topProbe && topProbe.scrollable === 'yes' ? (topProbe.headSticky === 'yes' && topProbe.headRegion !== 'drag') : 'skipped';
+      if (r.topHeadSticky === 'skipped') markSkipped('menuDetachLayout20261128.topHeadSticky', '注入占位后首页仍滚不动、吸顶头没贴到顶边，顶边探针无意义；真机长页面验');
       r.topProbe = topProbe;
       // 2026-11-28-11：照片第 1 项——宽窗口下 Pioneer 面板真实位置：
       // 旧断言只量 .content（1000px 宽时就通过），没量 .screen 的
@@ -17051,6 +17032,163 @@ async function runSelfTest() {
       } catch (e) { /* 忽略 */ }
       try { if (wasRunningBeforeGroup) await phoneRemoteApplyEnabled(); } catch (e) { /* 忽略 */ }
     }
+    return r;
+  })();
+  // 2026-11-29-2：标准标题栏与边框——主窗口 frame:true（源码断言，
+  // 沙盒无窗口管理器，原生标题栏拖动/缩放只在真机验）、可调大小、
+  // 背景色与透明配置一致、渲染层无 drag 规则与自定义三键残留、
+  // 透明默认关（源码默认值）、翻译结果浮窗 frame:true、框选覆盖层仍无边框。
+  nativeCheck.nativeFrame20261129 = await (async () => {
+    const r = {};
+    try {
+      const src = fs.readFileSync(__filename, 'utf8');
+      const createBlock = src.slice(src.indexOf('function createWindow()'), src.indexOf('function createWindow()') + 1500);
+      r.frameTrueInCreateWindow = /frame:\s*true/.test(createBlock);
+      const defaultsBlock = src.slice(src.indexOf('const defaults = {'), src.indexOf('const defaults = {') + 2000);
+      r.transparentDefaultFalse = /windowTransparent:\s*false/.test(defaultsBlock);
+      r.resultWinFrameTrue = /function openScreenTranslateResultWin[\s\S]*?frame:\s*true/.test(src);
+      r.overlayStillFrameless = /function openScreenTranslateOverlay[\s\S]*?frame:\s*false/.test(src);
+      r.noWindowMinMaxCloseIpc = !/ipcMain\.handle\('window-(minimize|maximize|close)'/.test(src);
+      r.mainResizable = mainWin.isResizable() === true;
+      const bg = mainWin.getBackgroundColor();
+      r.backgroundColor = bg;
+      r.backgroundMatchesConfig = getConfig().windowTransparent === true ? String(bg) === '#000000' : String(bg) === '#ffffff';
+      r.noCustomButtons = await js(`!document.querySelector('#win-controls') && !document.querySelector('#win-min') && !document.querySelector('#win-max') && !document.querySelector('#win-close')`);
+      r.noDragRules = await js(`![...document.styleSheets].some((s) => { try { return [...s.cssRules].some((x) => x.cssText && x.cssText.includes('-webkit-app-region')); } catch (e) { return false; } })`);
+      r.noWindowStateBridge = await js(`typeof window.toolbox.windowMinimize !== 'function' && typeof window.toolbox.windowMaximize !== 'function' && typeof window.toolbox.windowClose !== 'function'`);
+      r.panelBoundsBridge = await js(`typeof window.toolbox.windowSetPanelBounds === 'function'`);
+    } catch (e) { r.error = e.message || String(e); }
+    return r;
+  })();
+  // 2026-11-29-2：右侧面板彻底关闭——开→同键关→异键切换→再关，
+  // 实测窗口宽、内容区不可见、右缘无黑色大块残留。
+  nativeCheck.panelToggle20261129 = await (async () => {
+    const r = {};
+    const origBounds = mainWin.getBounds();
+    const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+    const state = async () => { try { return await js(`window.getPanelState()`); } catch (e) { return null; } };
+    const clickMenu = async (key) => { await js(`(async () => { await openMenuItem('${key}'); })()`); await sleep(600); };
+    // 等上一个开合 settled：之前某组可能刚点过菜单（enterPanel 是异步的），
+    // 忙时点菜单会被吞掉，先等闲置再归一化。
+    const waitIdle = async () => { for (let i = 0; i < 16; i++) { const s0 = await state(); if (!s0 || !s0.busy) return true; await sleep(300); } return false; };
+    try {
+      await js(`gotoScreen('home');`);
+      await sleep(400);
+      r.startState = await (async () => { const s0 = await state(); return s0 ? (s0.closed ? 'closed' : ('open:' + String(s0.key))) : 'null'; })();
+      r.startIdle = await waitIdle();
+      // 归一化到“打开工具箱总览”，不论之前哪组留了什么状态：
+      // 关着就点 toolbox 打开；开着别的功能就先点当前 key 关掉，再点 toolbox 打开。
+      let st = await state();
+      if (st && st.closed) { await clickMenu('toolbox'); await waitIdle(); }
+      else if (st && st.key && st.key !== 'toolbox') { await clickMenu(st.key); await waitIdle(); await clickMenu('toolbox'); await waitIdle(); }
+      st = await state();
+      r.startsOpen = !!(st && st.key === 'toolbox');
+      const menuW = await js(`Math.round(document.querySelector('#sidebar').getBoundingClientRect().width)`);
+      r.menuWidth = menuW;
+      const openW = mainWin.getBounds().width;
+      r.openWidth = openW;
+      // 同键再点：关闭。
+      await clickMenu('toolbox');
+      st = await state();
+      r.closedAfterSameKey = !!(st && st.closed);
+      const closedBounds = mainWin.getBounds();
+      r.closedWidth = closedBounds.width;
+      r.closedWidthMatchesMenu = Math.abs(closedBounds.width - menuW) <= 4;
+      const closedProbe = await js(`(function () {
+        const c = document.querySelector('.content');
+        const resizer = document.querySelector('#shell-resizer');
+        const cs = c ? getComputedStyle(c) : null;
+        const rc = c ? c.getBoundingClientRect() : null;
+        const rs = resizer ? getComputedStyle(resizer) : null;
+        const W = window.innerWidth;
+        const hits = [];
+        for (let dx = 2; dx <= 10; dx += 4) {
+          const el = document.elementFromPoint(W - dx, 100);
+          hits.push(el ? (el.closest('#sidebar') ? 'sidebar' : (el.id || (typeof el.className === 'string' ? el.className : el.tagName))) : 'null');
+        }
+        return { contentDisplay: cs ? cs.display : 'none', contentRectZero: !!rc && rc.width === 0 && rc.height === 0, resizerDisplay: rs ? rs.display : 'none', rightEdgeHits: hits };
+      })()`);
+      r.closedProbe = closedProbe;
+      r.contentHidden = closedProbe.contentDisplay === 'none' && closedProbe.contentRectZero === true;
+      r.resizerHidden = closedProbe.resizerDisplay === 'none';
+      r.rightEdgeIsMenu = Array.isArray(closedProbe.rightEdgeHits) && closedProbe.rightEdgeHits.every((h) => h === 'sidebar');
+      // 像素探针：关闭后窗口右缘内取点，不得是纯黑（旧 bug 留下的黑框是 (0,0,0)）。
+      try {
+        const img = await mainWin.webContents.capturePage();
+        const size = img.getSize();
+        const bmp = img.toBitmap();
+        const px = (x, y) => { const o = (y * size.width + x) * 4; return [bmp[o], bmp[o + 1], bmp[o + 2]]; };
+        const samples = [px(Math.max(0, size.width - 3), 100), px(Math.max(0, size.width - 3), 200)];
+        r.rightEdgePixels = samples;
+        r.rightEdgeNotPureBlack = samples.every((c) => !(c[0] <= 2 && c[1] <= 2 && c[2] <= 2));
+      } catch (e) {
+        markSkipped('panelToggle20261129.rightEdgeNotPureBlack', '截图取像素失败：' + (e.message || String(e)));
+        r.rightEdgeNotPureBlack = 'skipped';
+      }
+      // 异键切换：点别的菜单，面板恢复、尺寸恢复、切到对应屏。
+      await clickMenu('agents');
+      st = await state();
+      r.switchedKey = st && st.key;
+      r.switchedToAgents = !!(st && st.key === 'agents');
+      const switchedBounds = mainWin.getBounds();
+      r.switchedWidth = switchedBounds.width;
+      r.switchedWidthRestored = Math.abs(switchedBounds.width - openW) <= 4;
+      r.switchedContentVisible = await js(`(function () { const c = document.querySelector('.content'); const rc = c ? c.getBoundingClientRect() : null; return !!c && getComputedStyle(c).display !== 'none' && !!rc && rc.width > 0 && !!document.querySelector('#screen-agents.active'); })()`);
+      // 再点同键：又关回去。
+      await clickMenu('agents');
+      st = await state();
+      r.closedAgain = !!(st && st.closed);
+      r.closedAgainWidthMatchesMenu = Math.abs(mainWin.getBounds().width - menuW) <= 4;
+      // 设置齿轮同样遵循开合。
+      await js(`document.querySelector('#sidebar-settings').click();`);
+      await sleep(600);
+      st = await state();
+      r.settingsOpens = !!(st && st.key === 'settings');
+      r.settingsScreenActive = await js(`!!document.querySelector('#screen-settings.active')`);
+      await js(`document.querySelector('#sidebar-settings').click();`);
+      await sleep(600);
+      st = await state();
+      r.settingsCloses = !!(st && st.closed);
+    } catch (e) { r.error = e.message || String(e); }
+    finally {
+      try {
+        const st = await state();
+        if (st && st.closed) { await clickMenu('toolbox'); }
+      } catch (e) { /* 恢复失败不影响结果写盘 */ }
+      try { mainWin.setMinimumSize(900, 600); mainWin.setBounds(origBounds); } catch (e) { /* 忽略 */ }
+      await sleep(400);
+      try { await js(`gotoScreen('home');`); } catch (e) { /* 忽略 */ }
+    }
+    return r;
+  })();
+  // 2026-11-29-2：文案精简抽查——长 desc 已缩短/删除、关于行不再是
+  // 写死的旧版本号、统一后的 toast 已落地。
+  nativeCheck.copyTrim20261129 = await (async () => {
+    const r = {};
+    try {
+      const html = fs.readFileSync(path.join(__dirname, 'renderer', 'index.html'), 'utf8');
+      const jsSrc = fs.readFileSync(path.join(__dirname, 'renderer', 'renderer.js'), 'utf8');
+      r.noOldHardcodedVersion = !html.includes('2026-11-26-3');
+      r.noEdgeDragHint = !html.includes('边缘拖拽');
+      r.noLongUpdateNote = !html.includes('目前还没有推上 GitHub');
+      r.noTunDupDesc = !html.includes('安装前会明确提示：驱动从 WinTun 官网下载');
+      r.noLongHomeDesc = !html.includes('工具管理、数据嗅探与设置都在这里');
+      r.noLongFingerprint = !html.includes('改得前后不一致反而更可疑');
+      r.noLongPioneer = !html.includes('同一 IP 读上次结果');
+      r.noLongCrashToast = !jsSrc.includes('诊断日志里导出');
+      r.noLongCollision = !jsSrc.includes('是同一账号，共用登录态');
+      r.unifiedInstallToast = (jsSrc.match(/已启动，装完请在已安装里刷新核对/g) || []).length === 2;
+      r.videoEngineToastTrimmed = jsSrc.includes('视频引擎不在 winget 里');
+      r.updateToastTrimmed = jsSrc.includes('已更新，未在已安装里找到，请刷新');
+      r.smsToastTrimmed = jsSrc.includes('短信请手动添加，邮箱可用 Mail.tm 自动收码');
+      r.tunDescTrimmed = jsSrc.includes('Tun：WinTun 系统隧道。启动后在本机建一张虚拟网卡，整机流量都走隧道。');
+      r.webStepsUnified = jsSrc.includes('粘贴到令牌框。') && !jsSrc.includes('取令牌：登录');
+      await js(`gotoScreen('settings');`);
+      await new Promise((res) => setTimeout(res, 600));
+      const about = await js(`document.querySelector('#about-line')?.textContent || ''`);
+      r.aboutLine = about;
+      r.aboutShowsCurrentVersion = typeof about === 'string' && about.includes(DISPLAY_VERSION);
+    } catch (e) { r.error = e.message || String(e); }
     return r;
   })();
   // 2026-11-27-4：-27-3 观察到的“自测跑完进程不随 app.quit() 退出”——

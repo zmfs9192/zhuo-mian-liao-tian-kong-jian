@@ -59,10 +59,9 @@ contextBridge.exposeInMainWorld('toolbox', {
   browserOpenUrl: (kind, url) => ipcRenderer.invoke('browser-open-url', kind, url),
   vlcGetPrefs: () => ipcRenderer.invoke('vlc-get-prefs'),
   vlcSetPrefs: (patch) => ipcRenderer.invoke('vlc-set-prefs', patch),
-  // 窗口与系统（2026-11-26-3）：自定义标题栏按钮与窗口状态
-  windowMinimize: () => ipcRenderer.invoke('window-minimize'),
-  windowMaximize: () => ipcRenderer.invoke('window-maximize'),
-  windowClose: () => ipcRenderer.invoke('window-close'),
+  // 窗口与系统：标准标题栏（原生最小化/最大化/关闭）接管窗口控制，
+  // 这里只留窗口状态查询；面板开合收放窗口走 window-set-panel-bounds。
+  windowSetPanelBounds: (opts) => ipcRenderer.invoke('window-set-panel-bounds', opts || {}),
   windowStatus: () => ipcRenderer.invoke('window-status'),
   // 2026-11-28-4：界面缩放（webFrame 整页缩放，布局随窗口重排；
   // 范围 0.8–1.5，由渲染层读写配置 uiZoom 后调用）。
@@ -269,7 +268,7 @@ contextBridge.exposeInMainWorld('toolbox', {
   diagnosticsClearLogs: () => ipcRenderer.invoke('diagnostics-clear-logs'),
   // 事件
   on: (channel, cb) => {
-    const allowed = ['winget-job', 'component-progress', 'update-progress', 'publish-progress', 'test-goto', 'window-state', 'video-engine-progress', 'video-download-progress', 'embedded-browser-open', 'ctx-translate', 'ctx-open-link', 'external-protocol-ask', 'agent-chat-delta', 'screen-translate-result', 'menu-detached', 'menu-navigate', 'crash-recovered'];
+    const allowed = ['winget-job', 'component-progress', 'update-progress', 'publish-progress', 'test-goto', 'video-engine-progress', 'video-download-progress', 'embedded-browser-open', 'ctx-translate', 'ctx-open-link', 'external-protocol-ask', 'agent-chat-delta', 'screen-translate-result', 'menu-detached', 'menu-navigate', 'crash-recovered'];
     if (!allowed.includes(channel)) return;
     ipcRenderer.on(channel, (_e, payload) => cb(payload));
   },

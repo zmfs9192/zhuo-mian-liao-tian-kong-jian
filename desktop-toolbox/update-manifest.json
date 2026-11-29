@@ -1,34 +1,34 @@
 {
-  "version": "2026-11-29-1",
-  "internalVersion": "2026.11.29-1",
-  "displayVersion": "2026-11-29-1",
-  "releasedAt": "2026-11-28",
+  "version": "2026-11-29-4",
+  "internalVersion": "2026.11.29-4",
+  "displayVersion": "2026-11-29-4",
+  "releasedAt": "2026-11-29",
   "notes": "",
   "files": [
     {
       "path": "main.js",
-      "sha256": "3de1d6a11bbef9f01c38289443521f394f3ced0b325d65bc789cde33b52d81b8",
-      "size": 1128659
+      "sha256": "b753cc74449fab941aaaa6312af5f8e79f26ce18b46c9b9d646796cf6eccb556",
+      "size": 1136023
     },
     {
       "path": "preload.js",
-      "sha256": "dbf93839c862ff84189de888db75f6766e483092fe259abf04decf83775bff1d",
-      "size": 21493
+      "sha256": "e781e0fbafc9698deba5a436f35c73d7ff959f5390d23c9690d8788cf3b286a7",
+      "size": 21497
     },
     {
       "path": "renderer/index.html",
-      "sha256": "352b847d8822e12904f45200fc97bc5ee3ac79a91452427beca6b1d6a8f8e44b",
-      "size": 108691
+      "sha256": "3cefcee5bd44b5e94058da040f6e56a7bb87618078ff52dd92daaccce3119e81",
+      "size": 102428
     },
     {
       "path": "renderer/renderer.js",
-      "sha256": "0ee6b82400fb051df8e3a16281dbf52bf7d621c3ab7174bd6ef12c71d7a225e8",
-      "size": 439579
+      "sha256": "7720015815cfda5b8e5f2307e2d9f62b974017877b2a81e982fe687b6d8c62d6",
+      "size": 439647
     },
     {
       "path": "renderer/styles.css",
-      "sha256": "60be0e31441797a14ce41be3f21b86fe3d8655a47b8c4f06389421a82732679e",
-      "size": 62762
+      "sha256": "19f42a82714363e9a62b714ed89b2991ee407d4ba71c4083f5010d2f8cc54471",
+      "size": 60786
     }
   ]
 }

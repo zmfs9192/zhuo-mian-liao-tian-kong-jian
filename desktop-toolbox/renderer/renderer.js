@@ -33,10 +33,6 @@ const SVG_MAIL = SVG_ICON('<rect x="2" y="4" width="20" height="16" rx="2"/><pat
 const SVG_SLIDERS = SVG_ICON('<line x1="21" y1="4" x2="14" y2="4"/><line x1="10" y1="4" x2="3" y2="4"/><line x1="21" y1="12" x2="12" y2="12"/><line x1="8" y1="12" x2="3" y2="12"/><line x1="21" y1="20" x2="16" y2="20"/><line x1="12" y1="20" x2="3" y2="20"/><line x1="14" y1="2" x2="14" y2="6"/><line x1="8" y1="10" x2="8" y2="14"/><line x1="16" y1="18" x2="16" y2="22"/>');
 const SVG_GRID = SVG_ICON('<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/>');
 const SVG_USER = SVG_ICON('<path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>');
-const SVG_MAX = SVG_ICON('<rect x="3" y="3" width="18" height="18" rx="2"/>');
-const SVG_RESTORE = SVG_ICON('<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>');
-/* 窗口最大化按钮图标随状态切（之前三处直接写 ❐/▢ 文本，会盖掉 index.html 里的 SVG）。 */
-function setWinMaxIcon(maximized) { const b = document.querySelector('#win-max'); if (b) b.innerHTML = maximized ? SVG_RESTORE : SVG_MAX; }
 
 /* 新 IPC（video-*、pioneer-*、monitors-*、prompts-*、image-upload/edit、
  * github-installed-updates、agent-web-verify）由后端在 preload 里补齐；
@@ -497,6 +493,8 @@ function updateBackButtons() {
 $$('[data-screen]').forEach((b) => b.addEventListener('click', () => gotoScreen(b.dataset.screen)));
 $$('[data-nav="back"]').forEach((b) => b.addEventListener('click', goBack));
 window.toolbox.on('test-goto', (msg) => {
+  // 自测/托盘直跳某屏：面板关着时先恢复面板再切屏，免得只剩菜单。
+  if (openPanelKey === null) { openPanel().then(() => { openPanelKey = SCREEN_MENU_KEY[msg] || msg; gotoScreen(msg); }); return; }
   gotoScreen(msg);
 });
 
@@ -535,12 +533,45 @@ const MENU_ROUTE = {
   accounts: () => { gotoScreen('accounts'); renderAccounts(); },
   newchat: () => newAgentChat(),
 };
-function openMenuItem(key) {
-  if (key === 'newchat') { setMenuActive('agents'); newAgentChat(); return; }
-  if (key === 'screentranslate') { startScreenTranslateFromUi(); return; }
-  if (typeof key === 'string' && key.startsWith('plugin:')) { openPlugin(key.slice(7)); return; }
-  setMenuActive(key);
-  (MENU_ROUTE[key] || (() => gotoScreen('home')))();
+/* 2026-11-29-2：右侧内容面板开合——以当前打开的功能 key 为状态。
+ * 点菜单某功能打开面板；再点同一功能彻底关闭面板（内容区与分隔条
+ * display:none，窗口收回到只剩菜单宽）；点别的功能切换面板。
+ * 新聊天/屏幕翻译/插件/设置齿轮同样遵循；异步入口 await 完再定 key。
+ * 菜单分离时主窗口没有菜单，不收窗口（只切屏），免得留空窗口。 */
+let openPanelKey = 'toolbox'; // 启动默认打开工具箱总览
+let panelBusy = false;
+window.getPanelState = () => ({ key: openPanelKey, closed: openPanelKey === null, busy: panelBusy });
+async function openPanel() {
+  document.body.classList.remove('panel-closed');
+  try { await window.toolbox.windowSetPanelBounds({ open: true }); } catch (e) { /* 收放失败只影响窗口尺寸 */ }
+}
+async function closePanel() {
+  const sb = document.querySelector('#sidebar');
+  const menuWidth = sb ? Math.round(sb.getBoundingClientRect().width) : 240;
+  document.body.classList.add('panel-closed');
+  setMenuActive('');
+  try { await window.toolbox.windowSetPanelBounds({ open: false, menuWidth }); } catch (e) { /* 收放失败只影响窗口尺寸 */ }
+  openPanelKey = null;
+}
+/* 同一 key 再点关闭，不同 key 打开/切换；run 跑完才定 key。 */
+async function enterPanel(key, run) {
+  if (panelBusy) return;
+  panelBusy = true;
+  try {
+    if (key === openPanelKey && !document.body.classList.contains('menu-detached')) { await closePanel(); return; }
+    if (openPanelKey === null) await openPanel();
+    await run();
+    openPanelKey = key;
+  } finally { panelBusy = false; }
+}
+async function openMenuItem(key) {
+  if (key === 'newchat') { await enterPanel('newchat', async () => { setMenuActive('agents'); await newAgentChat(); }); return; }
+  if (key === 'screentranslate') { await enterPanel('screentranslate', async () => { await startScreenTranslateFromUi(); }); return; }
+  if (typeof key === 'string' && key.startsWith('plugin:')) { await enterPanel(key, async () => { await openPlugin(key.slice(7)); }); return; }
+  await enterPanel(key, async () => {
+    setMenuActive(key);
+    (MENU_ROUTE[key] || (() => gotoScreen('home')))();
+  });
 }
 /* 2026-11-28-6：屏幕翻译入口（菜单、设置页按钮共用）——
  * 未配轮巡时主进程返回明确提示，浮窗里直接说原因与去处。 */
@@ -566,7 +597,7 @@ $('#sidebar-new-chat').addEventListener('click', () => {
 /* 左下角设置：点齿轮进设置，只用点击，不用手势 */
 $('#sidebar-settings').addEventListener('click', () => {
   if (IS_MENU_WINDOW) { window.toolbox.menuNavigate('settings').catch(() => {}); return; }
-  setMenuActive('toolbox'); gotoScreen('settings');
+  enterPanel('settings', async () => { setMenuActive('toolbox'); gotoScreen('settings'); });
 });
 /* 2026-11-28-7：第 3 项：分离菜单 / 合并回主窗口 / 菜单窗口置顶。 */
 $('#menu-detach').addEventListener('click', async () => {
@@ -587,13 +618,13 @@ if (typeof window.toolbox.on === 'function') {
   window.toolbox.on('menu-navigate', (msg) => {
     const key = msg && msg.menu;
     if (!key) return;
-    if (key === 'settings') { setMenuActive('toolbox'); gotoScreen('settings'); return; }
+    if (key === 'settings') { enterPanel('settings', async () => { setMenuActive('toolbox'); gotoScreen('settings'); }); return; }
     openMenuItem(key);
   });
   window.toolbox.on('menu-detached', (msg) => { if (!IS_MENU_WINDOW) applyMenuDetached(msg && msg.detached); });
   // 2026-11-28-8：主进程崩溃后的重启恢复提示。
   window.toolbox.on('crash-recovered', (marker) => {
-    toast(`上次启动异常退出${marker && marker.message ? `（${marker.message}）` : ''}，诊断日志已保存，可在设置 → 备份与同步 → 诊断日志里导出。`);
+    toast(`上次启动异常退出${marker && marker.message ? `（${marker.message}）` : ''}，诊断日志已保存。`);
     renderDiagnostics();
   });
 }
@@ -896,7 +927,7 @@ async function verifyUpgrade(id) {
   const r = await window.toolbox.wingetInstalledOne(id);
   const row = r && r.row;
   if (row) toast(`${row.name || id}：${oldV || '?'} → ${row.version || '?'}，已在已安装里核对`);
-  else toast(`${id} 更新完成，但已安装里暂时没找到它，请点「刷新列表」再看一次`);
+  else toast('已更新，未在已安装里找到，请刷新');
 }
 
 $('#search-btn').addEventListener('click', async () => {
@@ -1095,7 +1126,7 @@ async function moveInstalled(row, btn) {
   loadInstalled();
 }
 async function uninstallInstalled(row, btn, prog) {
-  if (row.kind === 'video-engine' || row.source === 'video-engine') { toast('视频下载引擎不是 winget 安装的软件，不能在这里卸载；删掉 tools/video/ 下对应的 exe 文件即可'); return; }
+  if (row.kind === 'video-engine' || row.source === 'video-engine') { toast('视频引擎不在 winget 里，删 tools/video/ 下 exe 即可'); return; }
   // 2026-11-28-12，第 4 项：卸载要确认框；便携版删工具箱管理目录，
   // winget 装的走 winget 卸载；都走 toolbox-apps-uninstall 一个口子。
   const portable = row.source === 'toolbox-portable';
@@ -1345,7 +1376,7 @@ $('#prereq-install-all').addEventListener('click', async () => {
   const r = await window.toolbox.prereqStatus();
   const missing = (r.items || []).filter((x) => x.status === 'missing' && x.key !== 'winget').map((x) => x.key);
   const wingetMissing = (r.items || []).some((x) => x.key === 'winget' && x.status === 'missing');
-  if (wingetMissing) toast('winget 不在：请先在微软商店安装「应用安装程序」（App Installer），没有 winget 装不了别的。');
+  if (wingetMissing) toast('winget 不在：请先在微软商店安装「应用安装程序」（App Installer）。');
   if (!missing.length) { toast(wingetMissing ? '除 winget 外没有缺的。' : '必备都齐了。'); return; }
   const res = await window.toolbox.prereqInstall(missing);
   const bad = (res.results || []).filter((x) => !x.ok);
@@ -1379,7 +1410,7 @@ function showDepPanel(note, deps, conflicts) {
   const cf = $('#dep-conflicts');
   if (conflicts && conflicts.length) {
     cf.classList.remove('hidden');
-    cf.textContent = `依赖冲突：\n${conflicts.join('\n')}\n处理办法：升级依赖到要求版本（点「一起装」会先升级）；运行库多版本一般可并存，不用卸载旧版；实在不兼容就点「取消」，手动装对应版本再回来。`;
+    cf.textContent = `依赖冲突：\n${conflicts.join('\n')}\n处理办法：点「一起装」先升级依赖；不兼容就点「取消」，手动装对应版本。`;
   } else { cf.classList.add('hidden'); cf.textContent = ''; }
   panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
@@ -1391,7 +1422,7 @@ $('#dep-only-main').addEventListener('click', async () => {
   if (p.kind === 'winget') startJob(window.toolbox.wingetInstall(p.id));
   else {
     const res = await window.toolbox.githubInstallAsset(p.assetUrl, p.assetName);
-    if (res.ok) toast('安装程序已启动，装完后在「已安装」里点刷新核对');
+    if (res.ok) toast('已启动，装完请在已安装里刷新核对');
     else toast(res.error || '安装失败');
   }
 });
@@ -1407,7 +1438,7 @@ $('#dep-confirm').addEventListener('click', async () => {
   } else {
     const res = await window.toolbox.githubInstallWithDeps(p.assetUrl, p.assetName, depIds);
     if (!res.ok) { toast(res.error || '安装失败'); return; }
-    toast('安装程序已启动（依赖已先装好），装完后在「已安装」里点刷新核对');
+    toast('已启动，装完请在已安装里刷新核对');
     setTimeout(async () => {
       const rows = await loadInstalled();
       const hit = rows.find((x) => (x.name || '').toLowerCase().includes(p.repo.name.toLowerCase()) || (x.id || '').toLowerCase().includes(p.repo.name.toLowerCase()));
@@ -2014,7 +2045,7 @@ $('#vlc-prefs-save').addEventListener('click', async () => {
     language: $('#vlc-pref-lang').value.trim(),
     subtitleSize: $('#vlc-pref-subsize').value.trim(),
   });
-  toast(r.ok ? '偏好设置已保存，下次启动 VLC 时生效' : (r.error || '保存失败'));
+  toast(r.ok ? '偏好设置已保存' : (r.error || '保存失败'));
 });
 $('#vlc-prefs-reset').addEventListener('click', async () => {
   await window.toolbox.vlcSetPrefs({ networkCaching: '2000', volume: '', language: '', subtitleSize: '' });
@@ -3254,7 +3285,7 @@ function toggleSniffPreview(row, btn, it) {
   media.preload = 'metadata';
   if (!isAudio) media.playsInline = true;
   media.src = it.url || '';
-  media.addEventListener('error', () => { toast('这个地址内置播放器播不了（可能是防盗链或需要登录），请点下载'); });
+  media.addEventListener('error', () => { toast('这个地址内置播放器播不了，请点下载；m3u8 请在数据嗅探框里下载后播放'); });
   row.appendChild(media);
   btn.textContent = '收起预览';
   media.play().catch(() => { media.muted = true; media.play().catch(() => { /* 自动播放被禁时用户手动点播放 */ }); });
@@ -3474,7 +3505,7 @@ function sniffProxyRowsFor(wrap) {
     b.title = info.running ? '注入代理环境变量后启动' : '先启动本地代理';
     b.addEventListener('click', async () => {
       const r = await window.toolbox.sniffProxyLaunch(app.key);
-      if (r && r.ok) toast(`已嗅探启动「${app.name || app.key}」：它的代理流量会进请求日志`);
+      if (r && r.ok) toast(`已嗅探启动「${app.name || app.key}」`);
       else toast((r && r.error) || '启动失败');
     });
     row.appendChild(b);
@@ -4099,9 +4130,9 @@ async function maybePromptSaveAccount(url, _reason) {
   try { origin = new URL(url).origin; } catch (e) { origin = ''; }
   const r = await callTb('accountSave', {
     site: 'custom', siteName: host, name: `${host} 账号`,
-    loginUrl: origin || url, note: '浏览器登录后提示保存；用户名与密码未自动读取，请在账号管理里补填',
+    loginUrl: origin || url, note: '浏览器登录后提示保存；用户名与密码未自动读取，请补填用户名',
   });
-  if (r && r.ok) toast(`已保存到账号管理：${host} 账号（请在账号管理里补填用户名）`);
+  if (r && r.ok) toast(`已保存到账号管理：${host} 账号（请补填用户名）`);
   else toast((r && r.error) || '保存失败');
 }
 async function renderBrowser() {
@@ -4358,7 +4389,7 @@ async function deleteAccount(id) {
   const a = accountsCache.find((x) => x.id === id);
   if (!await customConfirm('删除账号', `确定删除账号「${(a && a.name) || ''}」吗？`, '删除')) return;
   const r = await callTb('accountDelete', id);
-  if (!r || r.ok === false) { toast(`账号没有删除：${(r && r.error) || '后端没有返回原因'}`); return; }
+  if (!r || r.ok === false) { toast(`删除失败：${(r && r.error) || '后端没有返回原因'}`); return; }
   if (id === currentAccountId) { currentAccountId = null; fillAccountForm(null); }
   if (id === activeAccountId) restoreDefaultWebview();
   closeDrawer({ restoreFocus: false }); // 在抽屉里删的，删完关抽屉
@@ -4818,21 +4849,6 @@ bindWindowSetting('#cfg-transparent', 'windowTransparent', '', '窗口透明已�
 bindWindowSetting('#cfg-close-tray', 'closeToTray', '关闭按钮行为已保存');
 bindWindowSetting('#cfg-autostart', 'autoStart', '开机自启已保存');
 
-/* 2026-11-26-6：无边框窗口——悬浮窗口按钮（右上角），关闭仍走原有最小化到托盘逻辑（按设置） */
-$('#win-min').addEventListener('click', () => window.toolbox.windowMinimize());
-$('#win-max').addEventListener('click', async () => {
-  const r = await window.toolbox.windowMaximize();
-  setWinMaxIcon(r.maximized);
-});
-$('#win-close').addEventListener('click', () => window.toolbox.windowClose());
-/* 侧边栏顶部是拖拽区，双击切换最大化（点按钮不触发） */
-$('#sidebar-head').addEventListener('dblclick', (e) => {
-  if (e.target.closest('button')) return;
-  window.toolbox.windowMaximize().then((r) => { setWinMaxIcon(r.maximized); });
-});
-window.toolbox.on('window-state', ({ maximized }) => {
-  setWinMaxIcon(maximized);
-});
 $('#pick-dir').addEventListener('click', async () => {
   const dir = await window.toolbox.pickDir();
   if (dir) { await window.toolbox.setConfig({ downloadDir: dir }); renderSettings(); }
@@ -4985,10 +5001,10 @@ const PROVIDERS = {
 };
 const WEB_SITE_NAMES = { deepseek: 'DeepSeek', doubao: '豆包', qwen: '通义千问', gemini: 'Gemini' };
 const AGENT_WEB_STEPS = {
-  deepseek: '取令牌：登录 DeepSeek 网页端后，在浏览器开发者工具的应用（Application）→ 本地存储里找到 userToken，复制粘贴到令牌框。',
-  doubao: '取令牌：登录豆包网页端后，复制浏览器里整段 Cookie，粘贴到令牌框。',
-  qwen: '取令牌：登录通义千问网页端后，复制包含 token、cookie 与 UA 的 JSON，粘贴到令牌框。',
-  gemini: '取令牌：登录 Gemini 网页端后，复制 __Secure-1PSID 与 __Secure-1PSIDTS 两项 Cookie，粘贴到令牌框。',
+  deepseek: '登录 DeepSeek 网页端，在开发者工具 → 应用 → 本地存储里找到 userToken，粘贴到令牌框。',
+  doubao: '登录豆包网页端，复制浏览器里整段 Cookie，粘贴到令牌框。',
+  qwen: '登录通义千问网页端，复制包含 token、cookie 与 UA 的 JSON，粘贴到令牌框。',
+  gemini: '登录 Gemini 网页端，复制 __Secure-1PSID 与 __Secure-1PSIDTS 两项 Cookie，粘贴到令牌框。',
 };
 function updateAgentWebFields() {
   const isWeb = $('#agent-conn-type').value === 'web';
@@ -5003,7 +5019,7 @@ $('#agent-web-verify').addEventListener('click', async (e) => {
   const r = await callTb('agentWebVerify', currentAgentId);
   if (!r || r.ok === false) { finish(false, `验证没有通过：${(r && r.error) || '后端没有返回原因'}`); return; }
   finish(true, r.login ? `已登录：${r.login}` : '验证通过');
-  if (r.collisionWith) toast(`注意：与「${r.collisionWith}」是同一账号，共用登录态与官网历史。`);
+  if (r.collisionWith) toast(`与「${r.collisionWith}」是同一账号`);
   renderAgents();
 });
 /* 2026-11-28-2：抽屉里的同账号碰撞提示（与列表同一规则）。 */
@@ -5016,7 +5032,7 @@ async function updateAgentCollisionHint(a) {
   const other = agents.find((x) => x.id !== a.id && x.connectionType === 'web'
     && String(x.webSite || x.provider || '').toLowerCase() === String(a.webSite || a.provider || '').toLowerCase()
     && x.webIdentityHash && x.webIdentityHash === a.webIdentityHash);
-  if (other) hint.textContent = `⚠ 与「${other.name}」是同一账号，共用登录态与官网历史。`;
+  if (other) hint.textContent = `⚠ 与「${other.name}」是同一账号`;
 }
 let currentAgentId = null;
 let currentChatId = null;
@@ -6091,7 +6107,7 @@ $('#reg-extract').addEventListener('click', async (e) => {
     else finish(false, `提取没有完成：${(r && r.error) || '后端没有返回原因'}`);
     return;
   }
-  finish(false, '短信自动提取暂不可用：没有公开可用的免费短信接口，请手动添加记录；邮箱可用 Mail.tm 自动收码（切到邮箱页签）');
+  finish(false, '短信请手动添加，邮箱可用 Mail.tm 自动收码');
 });
 $('#reg-auto').addEventListener('change', (e) => {
   if (regAutoTimer) { clearInterval(regAutoTimer); regAutoTimer = null; }
@@ -6456,7 +6472,7 @@ const PROXY_MODE_DESC = {
   smart: '智能：只把海外 AI 服务走代理，国内服务直接连。',
   global: '全局：智能体全部请求都走代理。',
   manual: '手动代理：使用下方填写的 HTTP 代理服务器。',
-  tun: 'Tun：WinTun 系统隧道。启动后在本机建一张虚拟网卡，整机流量都走隧道；首次安装需弹一次确认框拉起提权 helper，智能/全局模式不需要 Tun 与管理员权限。',
+  tun: 'Tun：WinTun 系统隧道。启动后在本机建一张虚拟网卡，整机流量都走隧道。',
 };
 async function renderProxy() {
   renderTunStatus();
